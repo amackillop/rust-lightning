@@ -10,7 +10,7 @@
 
 use crate::chain::chaininterface::{
 	fee_for_weight, BroadcasterInterface, ConfirmationTarget, FeeEstimator, TransactionType,
-	INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
+	FEERATE_FLOOR_SATS_PER_KW, INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
 };
 use crate::chain::channelmonitor::{ANTI_REORG_DELAY, ARCHIVAL_DELAY_BLOCKS};
 use crate::chain::{self, BlockLocator, Confirm, Filter, Listen, WatchedOutput};
@@ -36,8 +36,9 @@ use bitcoin::block::Header;
 use bitcoin::consensus::encode::VarInt;
 use bitcoin::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::locktime::absolute::LockTime;
+use bitcoin::policy::MAX_STANDARD_TX_WEIGHT;
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
-use bitcoin::{BlockHash, Script, ScriptBuf, Transaction, Txid};
+use bitcoin::{Amount, BlockHash, Script, ScriptBuf, Transaction, Txid};
 
 use core::future::Future;
 use core::ops::Deref;
@@ -341,6 +342,10 @@ impl_writeable_tlv_based_enum!(OutputSpendStatus,
 /// Broadcast batches are kept together for fee replacement and rebroadcast unchanged until a
 /// sufficient fee increase is available.
 ///
+/// Outputs whose marginal spending fee exceeds their value, or whose batch cannot produce a
+/// non-dust destination, remain tracked and are reconsidered on later calls. Input costs are
+/// estimated with [`OutputSpender::get_spendable_output_input_weight`].
+///
 /// This needs to be notified of chain state changes either via its [`Listen`] or [`Confirm`]
 /// implementation and hence has to be connected with the utilized chain data sources.
 ///
@@ -512,8 +517,10 @@ where
 
 	/// Regenerates and broadcasts the spending transaction for any outputs that are pending
 	async fn regenerate_and_broadcast_spend_if_necessary_internal(&self) -> Result<(), ()> {
-		let tx_feerate =
-			self.fee_estimator.get_est_sat_per_1000_weight(ConfirmationTarget::OutputSpendingFee);
+		let tx_feerate = self
+			.fee_estimator
+			.get_est_sat_per_1000_weight(ConfirmationTarget::OutputSpendingFee)
+			.max(FEERATE_FLOOR_SATS_PER_KW);
 		let filter_fn = |o: &TrackedSpendableOutput, cur_height: u32| {
 			if o.status.is_confirmed() {
 				// Don't rebroadcast confirmed txs.
@@ -530,6 +537,13 @@ where
 				return false;
 			}
 
+			if matches!(o.status, OutputSpendStatus::PendingInitialBroadcast { .. }) {
+				return self.output_value(&o.descriptor)
+					> fee_for_weight(
+						tx_feerate,
+						self.output_spender.get_spendable_output_input_weight(&o.descriptor),
+					);
+			}
 			true
 		};
 
@@ -722,6 +736,14 @@ where
 		res
 	}
 
+	fn usable_transaction(tx: &Transaction) -> bool {
+		tx.weight().to_wu() <= MAX_STANDARD_TX_WEIGHT as u64
+			&& tx
+				.output
+				.iter()
+				.any(|o| o.value > Amount::ZERO && o.value >= o.script_pubkey.minimal_non_dust())
+	}
+
 	fn generate_spending_transaction(
 		&self, state: &SweeperState, first: &TrackedSpendableOutput, destination: ScriptBuf,
 		feerate: u32, eligible: impl Fn(&TrackedSpendableOutput, u32) -> bool,
@@ -742,10 +764,30 @@ where
 			})
 			.map(|o| (o.descriptor.spendable_outpoint(), &o.descriptor))
 			.collect();
-		// Preserve unconfirmed batches so replacements pay for the same input set.
-		// Rebuild remaining outputs when a batch is no longer complete.
-		let previous_tx = previous_tx.filter(|tx| tx.input.len() == candidates.len());
-		let descriptors: Vec<_> = candidates.into_values().collect();
+		// Preserve relayable unconfirmed batches so replacements pay for the same input set.
+		// Outputs left behind by partial confirmations or unusable transactions can be resampled.
+		let previous_tx = previous_tx
+			.filter(|tx| tx.input.len() == candidates.len() && Self::usable_transaction(tx));
+		let mut descriptors = Vec::new();
+		let mut input_weight = 0;
+		for descriptor in candidates.into_values() {
+			if previous_tx.is_none() {
+				let weight = self.output_spender.get_spendable_output_input_weight(descriptor);
+				let value = self.output_value(descriptor);
+				if value <= fee_for_weight(feerate, weight) {
+					continue;
+				}
+				let total_weight =
+					Self::sweep_weight(descriptors.len() + 1, input_weight + weight, &destination);
+				if total_weight > MAX_STANDARD_TX_WEIGHT as u64 {
+					continue;
+				}
+				input_weight += weight;
+				descriptors.push(descriptor);
+			} else {
+				descriptors.push(descriptor);
+			}
+		}
 		self.spend_outputs(state, &descriptors, destination, feerate, previous_tx)
 	}
 
@@ -801,6 +843,21 @@ where
 			if fee_for_weight(tx_feerate, weight) < replacement_fee {
 				return Ok(Some(tx.clone()));
 			}
+		}
+		let uneconomic_input = descriptors.iter().any(|d| {
+			self.output_value(d)
+				<= fee_for_weight(
+					tx_feerate,
+					self.output_spender.get_spendable_output_input_weight(d),
+				)
+		});
+		if uneconomic_input
+			|| weight > MAX_STANDARD_TX_WEIGHT as u64
+			|| input_value
+				< fee_for_weight(tx_feerate, weight)
+					+ change_destination_script.minimal_non_dust().to_sat()
+		{
+			return Ok(previous_tx.cloned());
 		}
 		let cur_height = sweeper_state.best_block.height;
 		let locktime = Some(LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO));
@@ -1078,6 +1135,10 @@ where
 ///
 /// Broadcast batches are kept together for fee replacement and rebroadcast unchanged until a
 /// sufficient fee increase is available.
+///
+/// Outputs whose marginal spending fee exceeds their value, or whose batch cannot produce a
+/// non-dust destination, remain tracked and are reconsidered on later calls. Input costs are
+/// estimated with [`OutputSpender::get_spendable_output_input_weight`].
 ///
 /// For an asynchronous version of this struct, see [`OutputSweeper`].
 ///
@@ -1548,6 +1609,130 @@ mod tests {
 				.latest_spending_tx(),
 			Some(&split)
 		);
+	}
+
+	#[test]
+	fn sweep_defers_uneconomic_inputs_until_fees_fall() {
+		let sweeper = test_sweeper(10_000);
+		let valuable = sweep_descriptor(&sweeper, 0, 100_000);
+		let small = sweep_descriptor(&sweeper, 1, 2_000);
+		let dust = sweep_descriptor(&sweeper, 2, 1);
+		track(&sweeper, vec![valuable.clone(), small.clone(), dust.clone()]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(
+			txs[0].input.len(),
+			1,
+			"Uneconomic inputs must not consume other outputs' value"
+		);
+		assert_eq!(
+			txs[0].input[0].previous_output,
+			valuable.spendable_outpoint().into_bitcoin_outpoint()
+		);
+		for output in sweeper.tracked_spendable_outputs() {
+			assert_eq!(output.status.latest_spending_tx().is_some(), output.descriptor == valuable);
+		}
+		*sweeper.sweeper.fee_estimator.sat_per_kw.lock().unwrap() = 253;
+		for _ in 0..3 {
+			sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		}
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(
+			txs[0].input[0].previous_output,
+			small.spendable_outpoint().into_bitcoin_outpoint()
+		);
+		assert!(sweeper.tracked_spendable_outputs().iter().any(|o| o.descriptor == dust
+			&& matches!(o.status, OutputSpendStatus::PendingInitialBroadcast { .. })));
+	}
+
+	#[test]
+	fn sweep_requires_a_non_dust_destination() {
+		let sweeper = test_sweeper(1_000);
+		track(&sweeper, vec![sweep_descriptor(&sweeper, 0, 500)]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		assert!(
+			sweeper.sweeper.broadcaster.txn_broadcast().is_empty(),
+			"A sweep must recover a non-dust output"
+		);
+		assert!(matches!(
+			sweeper.tracked_spendable_outputs()[0].status,
+			OutputSpendStatus::PendingInitialBroadcast { .. }
+		));
+		*sweeper.sweeper.fee_estimator.sat_per_kw.lock().unwrap() = 253;
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(txs[0].output.len(), 1);
+		assert!(txs[0].output[0].value >= txs[0].output[0].script_pubkey.minimal_non_dust());
+	}
+
+	#[test]
+	fn sweep_uses_the_relay_fee_floor() {
+		let sweeper = test_sweeper(0);
+		track(&sweeper, vec![sweep_descriptor(&sweeper, 0, 100_000)]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let tx = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		assert!(
+			100_000 - tx.output[0].value.to_sat() >= tx.weight().to_wu() / 4,
+			"Sweeps must pay at least the relay fee floor"
+		);
+	}
+
+	#[test]
+	fn sweep_combines_small_positive_value_inputs() {
+		let sweeper = test_sweeper(1_000);
+		track(&sweeper, (0..3).map(|i| sweep_descriptor(&sweeper, i, 450)).collect());
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(txs[0].input.len(), 3);
+		assert_eq!(txs[0].output.len(), 1);
+		assert!(txs[0].output[0].value >= txs[0].output[0].script_pubkey.minimal_non_dust());
+	}
+
+	#[test]
+	fn sweep_splits_oversized_persisted_batches() {
+		let sweeper = test_sweeper(1_000);
+		let descriptors: Vec<_> =
+			(0..3_000).map(|i| sweep_descriptor(&sweeper, i, 10_000)).collect();
+		let refs: Vec<_> = descriptors.iter().collect();
+		let script = sweeper.sweeper.output_spender.get_destination_script([0; 32]).unwrap();
+		let oversized = sweeper
+			.sweeper
+			.output_spender
+			.spend_spendable_outputs(&refs, vec![], script, 1_000, None, &Secp256k1::new())
+			.unwrap();
+		assert!(oversized.weight().to_wu() > bitcoin::policy::MAX_STANDARD_TX_WEIGHT as u64);
+		track(&sweeper, descriptors);
+		for output in &mut sweeper.sweeper.sweeper_state.lock().unwrap().outputs {
+			output.status.broadcast(BlockHash::all_zeros(), 999, oversized.clone());
+		}
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert!(
+			txs[0].weight().to_wu() <= bitcoin::policy::MAX_STANDARD_TX_WEIGHT as u64,
+			"Persisted nonstandard batches must be split into relayable transactions"
+		);
+	}
+
+	#[test]
+	fn sweep_limits_transaction_weight() {
+		let sweeper = test_sweeper(1_000);
+		track(&sweeper, (0..3_000).map(|i| sweep_descriptor(&sweeper, i, 10_000)).collect());
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert!(
+			txs[0].weight().to_wu() <= bitcoin::policy::MAX_STANDARD_TX_WEIGHT as u64,
+			"A large backlog must produce standard-sized transactions"
+		);
+		assert!(sweeper
+			.tracked_spendable_outputs()
+			.iter()
+			.any(|o| o.status.latest_spending_tx().is_none()));
 	}
 
 	struct DummyBroadcaster;

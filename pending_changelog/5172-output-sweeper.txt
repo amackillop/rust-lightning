@@ -6,3 +6,5 @@
 # Improvements
  * Existing sweep batches are preserved for fee replacement and rebroadcast
    unchanged when fees do not warrant a bump.
+ * `OutputSweeper` defers uneconomic inputs and requires a non-dust destination,
+   while limiting transaction weight. Deferred inputs are reconsidered later.
