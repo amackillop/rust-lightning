@@ -390,7 +390,8 @@ where
 		output_spender: O, change_destination_source: D, kv_store: K, logger: L,
 	) -> Self {
 		let outputs = Vec::new();
-		let sweeper_state = Mutex::new(SweeperState { outputs, best_block, dirty: false });
+		let sweeper_state =
+			Mutex::new(SweeperState { outputs, best_block, dirty: false, pending_persistences: 0 });
 		Self {
 			sweeper_state,
 			pending_sweep: AtomicBool::new(false),
@@ -540,7 +541,13 @@ where
 
 		// Request a new change address outside of the mutex to avoid the mutex crossing await.
 		let change_destination_script =
-			self.change_destination_source.get_change_destination_script().await?;
+			match self.change_destination_source.get_change_destination_script().await {
+				Ok(script) => script,
+				Err(()) => {
+					self.update_state(|_| Ok(((), false))).await?;
+					return Err(());
+				},
+			};
 
 		// Sweep the outputs.
 		let spending_tx_and_chan_id = self
@@ -677,30 +684,48 @@ where
 
 	/// Updates the sweeper state by executing the given callback. Persists the state afterwards if it is marked dirty,
 	/// unless skip_persist is true. Returning true for skip_persist allows the callback to postpone persisting a
-	/// potentially dirty state.
+	/// potentially dirty state. Callback errors still persist any dirty state before returning.
 	async fn update_state<X>(
 		&self, callback: impl FnOnce(&mut SweeperState) -> Result<(X, bool), ()>,
 	) -> Result<X, ()> {
 		let (fut, res) = {
 			let mut state_lock = self.sweeper_state.lock().unwrap();
 
-			let (res, skip_persist) = callback(&mut state_lock)?;
-			if !state_lock.dirty || skip_persist {
-				return Ok(res);
+			let (res, skip_persist) = match callback(&mut state_lock) {
+				Ok((res, skip_persist)) => (Ok(res), skip_persist),
+				Err(()) => (Err(()), false),
+			};
+			if skip_persist || (!state_lock.dirty && state_lock.pending_persistences == 0) {
+				return res;
 			}
 
 			state_lock.dirty = false;
+			state_lock.pending_persistences += 1;
 
 			(self.persist_state(&state_lock), res)
 		};
 
-		fut.await.map_err(|e| {
-			self.sweeper_state.lock().unwrap().dirty = true;
+		// An unfinished write cannot acknowledge another caller's update. Its state must also be
+		// retried if the persistence future is cancelled or fails.
+		struct PendingPersistenceGuard<'a> {
+			state: &'a Mutex<SweeperState>,
+			completed: bool,
+		}
+		impl Drop for PendingPersistenceGuard<'_> {
+			fn drop(&mut self) {
+				let mut state = self.state.lock().unwrap();
+				state.pending_persistences -= 1;
+				state.dirty |= !self.completed;
+			}
+		}
+		let mut guard = PendingPersistenceGuard { state: &self.sweeper_state, completed: false };
 
+		fut.await.map_err(|e| {
 			log_error!(self.logger, "Error persisting OutputSweeper: {:?}", e);
 		})?;
+		guard.completed = true;
 
-		Ok(res)
+		res
 	}
 
 	fn spend_outputs(
@@ -868,12 +893,14 @@ struct SweeperState {
 	outputs: Vec<TrackedSpendableOutput>,
 	best_block: BlockLocator,
 	dirty: bool,
+	pending_persistences: usize,
 }
 
 impl_writeable_tlv_based!(SweeperState, {
 	(0, outputs, required_vec),
 	(2, best_block, required),
 	(_unused, dirty, (static_value, false)),
+	(_unused, pending_persistences, (static_value, 0)),
 });
 
 /// A `enum` signalling to the [`OutputSweeper`] that it should delay spending an output until a
@@ -1198,6 +1225,7 @@ mod tests {
 	use crate::util::async_poll::dummy_waker;
 	use crate::util::logger::Record;
 	use crate::util::native_async::MaybeSend;
+	use crate::util::test_utils::TestStore;
 
 	use bitcoin::hashes::Hash as _;
 	use bitcoin::secp256k1::All;
@@ -1278,6 +1306,159 @@ mod tests {
 		) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + MaybeSend {
 			core_future::ready(Ok(Vec::new()))
 		}
+	}
+
+	fn test_descriptor() -> SpendableOutputDescriptor {
+		SpendableOutputDescriptor::StaticOutput {
+			outpoint: OutPoint { txid: Txid::all_zeros(), index: 0 },
+			output: TxOut { value: Amount::from_sat(100_000), script_pubkey: ScriptBuf::new() },
+			channel_keys_id: None,
+		}
+	}
+
+	fn check_duplicate_tracking_waits_for_persistence(cancel_first: bool) {
+		let store = TestStore::new(false);
+		let sweeper = OutputSweeper::new(
+			BlockLocator::new(BlockHash::all_zeros(), 1_000),
+			DummyBroadcaster,
+			DummyFeeEstimator,
+			None::<DummyFilter>,
+			DummyOutputSpender,
+			Box::new(DummyChangeDestSource),
+			&store,
+			DummyLogger,
+		);
+		let waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&waker);
+		let mut first = Box::pin(sweeper.track_spendable_outputs(
+			vec![test_descriptor()],
+			None,
+			None,
+			false,
+			None,
+		));
+		assert_eq!(first.as_mut().poll(&mut ctx), Poll::Pending);
+		let mut first = Some(first);
+		if cancel_first {
+			drop(first.take());
+		}
+
+		let mut retry = pin!(sweeper.track_spendable_outputs(
+			vec![test_descriptor()],
+			None,
+			None,
+			false,
+			None,
+		));
+		assert_eq!(
+			retry.as_mut().poll(&mut ctx),
+			Poll::Pending,
+			"Duplicate tracking must await durable persistence",
+		);
+		assert_eq!(
+			store
+				.list_pending_async_writes(
+					OUTPUT_SWEEPER_PERSISTENCE_PRIMARY_NAMESPACE,
+					OUTPUT_SWEEPER_PERSISTENCE_SECONDARY_NAMESPACE,
+					OUTPUT_SWEEPER_PERSISTENCE_KEY,
+				)
+				.len(),
+			2
+		);
+		store.complete_all_async_writes();
+		assert_eq!(retry.as_mut().poll(&mut ctx), Poll::Ready(Ok(())));
+		if let Some(mut first) = first {
+			assert_eq!(first.as_mut().poll(&mut ctx), Poll::Ready(Ok(())));
+		}
+		assert_eq!(sweeper.tracked_spendable_outputs().len(), 1);
+	}
+
+	#[test]
+	fn cancelled_tracking_retries_persistence() {
+		check_duplicate_tracking_waits_for_persistence(true);
+	}
+
+	#[test]
+	fn concurrent_duplicate_tracking_waits_for_persistence() {
+		check_duplicate_tracking_waits_for_persistence(false);
+	}
+
+	struct FailingChangeDestSource;
+	impl ChangeDestinationSource for FailingChangeDestSource {
+		fn get_change_destination_script<'a>(
+			&'a self,
+		) -> impl Future<Output = Result<ScriptBuf, ()>> + MaybeSend + 'a {
+			core_future::ready(Err(()))
+		}
+	}
+
+	struct FailingOutputSpender;
+	impl OutputSpender for FailingOutputSpender {
+		fn spend_spendable_outputs(
+			&self, _: &[&SpendableOutputDescriptor], _: Vec<TxOut>, _: ScriptBuf, _: u32,
+			_: Option<LockTime>, _: &Secp256k1<All>,
+		) -> Result<Transaction, ()> {
+			Err(())
+		}
+	}
+
+	fn check_failed_sweep_persists_chain_state<D: ChangeDestinationSource, O: OutputSpender>(
+		change_source: D, spender: O,
+	) {
+		let store = TestStore::new(false);
+		let initial_hash = BlockHash::from_byte_array([1; 32]);
+		let sweeper = OutputSweeper::new(
+			BlockLocator::new(initial_hash, 1_000),
+			DummyBroadcaster,
+			DummyFeeEstimator,
+			None::<DummyFilter>,
+			spender,
+			Box::new(change_source),
+			KVStoreSyncWrapper(&store),
+			DummyLogger,
+		);
+		let waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&waker);
+		assert_eq!(pin!(sweeper.track_spendable_outputs(
+			vec![test_descriptor()], None, None, false, None,
+		)).as_mut().poll(&mut ctx), Poll::Ready(Ok(())));
+
+		let header = Header {
+			version: bitcoin::block::Version::NO_SOFT_FORK_SIGNALLING,
+			prev_blockhash: initial_hash,
+			merkle_root: bitcoin::hash_types::TxMerkleNode::all_zeros(),
+			time: 1,
+			bits: bitcoin::pow::CompactTarget::from_consensus(42),
+			nonce: 42,
+		};
+		sweeper.best_block_updated(&header, 1_001);
+		assert_eq!(
+			pin!(sweeper.regenerate_and_broadcast_spend_if_necessary()).as_mut().poll(&mut ctx),
+			Poll::Ready(Err(()))
+		);
+		let bytes = KVStoreSync::read(
+			&store,
+			OUTPUT_SWEEPER_PERSISTENCE_PRIMARY_NAMESPACE,
+			OUTPUT_SWEEPER_PERSISTENCE_SECONDARY_NAMESPACE,
+			OUTPUT_SWEEPER_PERSISTENCE_KEY,
+		)
+		.unwrap();
+		let persisted_state = SweeperState::read(&mut &bytes[..]).unwrap();
+		assert_eq!(
+			persisted_state.best_block,
+			sweeper.current_best_block(),
+			"Failed sweeps must persist chain progress",
+		);
+	}
+
+	#[test]
+	fn address_failure_persists_chain_state() {
+		check_failed_sweep_persists_chain_state(FailingChangeDestSource, DummyOutputSpender);
+	}
+
+	#[test]
+	fn signing_failure_persists_chain_state() {
+		check_failed_sweep_persists_chain_state(DummyChangeDestSource, FailingOutputSpender);
 	}
 
 	#[test]
