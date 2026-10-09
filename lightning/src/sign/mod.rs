@@ -1044,6 +1044,24 @@ impl<T: NodeSigner + ?Sized, N: Deref<Target = T>> NodeSigner for N {
 /// A trait that describes a wallet capable of creating a spending [`Transaction`] from a set of
 /// [`SpendableOutputDescriptor`]s.
 pub trait OutputSpender {
+	/// Returns an upper bound on the weight added by an input spending `descriptor`, including
+	/// its witness and scriptSig, but excluding the transaction's input-count encoding.
+	///
+	/// This is used by [`OutputSweeper`] to avoid spending inputs whose fees exceed their value.
+	/// The default supports the descriptors spent by [`KeysManager`]. Implementations spending
+	/// [`SpendableOutputDescriptor::StaticOutput`]s with scripts other than P2WPKH must override
+	/// this method to account for their spending requirements.
+	///
+	/// [`OutputSweeper`]: crate::util::sweep::OutputSweeper
+	fn get_spendable_output_input_weight(&self, descriptor: &SpendableOutputDescriptor) -> u64 {
+		let witness_weight = match descriptor {
+			SpendableOutputDescriptor::StaticOutput { .. } => P2WPKH_WITNESS_WEIGHT,
+			SpendableOutputDescriptor::DelayedPaymentOutput(output) => output.max_witness_length(),
+			SpendableOutputDescriptor::StaticPaymentOutput(output) => output.max_witness_length(),
+		};
+		chan_utils::BASE_INPUT_WEIGHT + chan_utils::EMPTY_SCRIPT_SIG_WEIGHT + witness_weight
+	}
+
 	/// Creates a [`Transaction`] which spends the given descriptors to the given outputs, plus an
 	/// output to the given change destination (if sufficient change value remains). The
 	/// transaction will have a feerate, at least, of the given value.
@@ -1064,6 +1082,10 @@ pub trait OutputSpender {
 }
 
 impl<T: OutputSpender + ?Sized, O: Deref<Target = T>> OutputSpender for O {
+	fn get_spendable_output_input_weight(&self, descriptor: &SpendableOutputDescriptor) -> u64 {
+		self.deref().get_spendable_output_input_weight(descriptor)
+	}
+
 	fn spend_spendable_outputs(
 		&self, descriptors: &[&SpendableOutputDescriptor], outputs: Vec<TxOut>,
 		change_destination_script: ScriptBuf, feerate_sat_per_1000_weight: u32,

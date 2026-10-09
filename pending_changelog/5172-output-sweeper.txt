@@ -1,0 +1,4 @@
+# API Updates
+ * `OutputSpender::get_spendable_output_input_weight` provides an overridable
+   input weight estimate for output sweeping. Custom spenders handling
+   `StaticOutput` scripts other than P2WPKH must override the default estimate.
