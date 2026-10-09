@@ -9,11 +9,13 @@
 //! sweeping them.
 
 use crate::chain::chaininterface::{
-	BroadcasterInterface, ConfirmationTarget, FeeEstimator, TransactionType,
+	fee_for_weight, BroadcasterInterface, ConfirmationTarget, FeeEstimator, TransactionType,
+	INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
 };
 use crate::chain::channelmonitor::{ANTI_REORG_DELAY, ARCHIVAL_DELAY_BLOCKS};
 use crate::chain::{self, BlockLocator, Confirm, Filter, Listen, WatchedOutput};
 use crate::io;
+use crate::ln::chan_utils::SEGWIT_MARKER_FLAG_WEIGHT;
 use crate::ln::msgs::DecodeError;
 use crate::ln::types::ChannelId;
 use crate::prelude::*;
@@ -31,9 +33,11 @@ use crate::util::ser::{Readable, ReadableArgs, Writeable};
 use crate::{log_debug, log_error};
 
 use bitcoin::block::Header;
+use bitcoin::consensus::encode::VarInt;
+use bitcoin::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::locktime::absolute::LockTime;
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
-use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid};
+use bitcoin::{BlockHash, Script, ScriptBuf, Transaction, Txid};
 
 use core::future::Future;
 use core::ops::Deref;
@@ -334,6 +338,9 @@ impl_writeable_tlv_based_enum!(OutputSpendStatus,
 /// Users should call [`Self::track_spendable_outputs`] for any [`SpendableOutputDescriptor`]s
 /// received via [`Event::SpendableOutputs`].
 ///
+/// Broadcast batches are kept together for fee replacement and rebroadcast unchanged until a
+/// sufficient fee increase is available.
+///
 /// This needs to be notified of chain state changes either via its [`Listen`] or [`Confirm`]
 /// implementation and hence has to be connected with the utilized chain data sources.
 ///
@@ -505,6 +512,8 @@ where
 
 	/// Regenerates and broadcasts the spending transaction for any outputs that are pending
 	async fn regenerate_and_broadcast_spend_if_necessary_internal(&self) -> Result<(), ()> {
+		let tx_feerate =
+			self.fee_estimator.get_est_sat_per_1000_weight(ConfirmationTarget::OutputSpendingFee);
 		let filter_fn = |o: &TrackedSpendableOutput, cur_height: u32| {
 			if o.status.is_confirmed() {
 				// Don't rebroadcast confirmed txs.
@@ -556,44 +565,29 @@ where
 					let cur_height = sweeper_state.best_block.height;
 					let cur_hash = sweeper_state.best_block.block_hash;
 
-					let respend_descriptors_set: HashSet<&SpendableOutputDescriptor> =
-						sweeper_state
-							.outputs
-							.iter()
-							.filter(|o| filter_fn(*o, cur_height))
-							.map(|o| &o.descriptor)
-							.collect();
+					let first = match sweeper_state.outputs.iter().position(|o| filter_fn(o, cur_height)) {
+						Some(first) => first,
+						None => return Ok((None, false)),
+					};
+					// Rotate even on failed attempts so a broken signer cannot monopolize retries.
+					sweeper_state.outputs.rotate_left(first + 1);
+					sweeper_state.dirty = true;
+					let first = sweeper_state.outputs.last().unwrap();
+					let spending_tx = self
+						.generate_spending_transaction(sweeper_state, first, change_destination_script, tx_feerate, &filter_fn)
+						.map_err(|e| { log_error!(self.logger, "Error spending outputs: {:?}", e); })?;
 
-					// we first collect into a set to avoid duplicates and to "randomize" the order
-					// in which outputs are spent. Then we collect into a vec as that is what
-					// `spend_outputs` requires.
-					let respend_descriptors: Vec<&SpendableOutputDescriptor> =
-						respend_descriptors_set.into_iter().collect();
-
-					// Generate the spending transaction and broadcast it.
-					if !respend_descriptors.is_empty() {
-						let spending_tx = self
-							.spend_outputs(
-								&sweeper_state,
-								&respend_descriptors,
-								change_destination_script,
-							)
-							.map_err(|e| {
-								log_error!(self.logger, "Error spending outputs: {:?}", e);
-							})?;
-
+					if let Some(spending_tx) = spending_tx {
 						log_debug!(
 							self.logger,
 							"Generating and broadcasting sweeping transaction {}",
 							spending_tx.compute_txid()
 						);
 
-						// As we didn't modify the state so far, the same filter_fn yields the same elements as
-						// above.
 						let respend_outputs = sweeper_state
 							.outputs
 							.iter_mut()
-							.filter(|o| filter_fn(&**o, cur_height));
+							.filter(|o| !o.status.is_confirmed() && o.is_spent_in(&spending_tx));
 						let mut channels = Vec::new();
 						for output_info in respend_outputs {
 							if let Some(filter) = self.chain_data_source.as_ref() {
@@ -728,22 +722,116 @@ where
 		res
 	}
 
+	fn generate_spending_transaction(
+		&self, state: &SweeperState, first: &TrackedSpendableOutput, destination: ScriptBuf,
+		feerate: u32, eligible: impl Fn(&TrackedSpendableOutput, u32) -> bool,
+	) -> Result<Option<Transaction>, ()> {
+		let previous_tx = first.status.latest_spending_tx();
+		let candidates: HashMap<_, _> = state
+			.outputs
+			.iter()
+			.filter(|o| {
+				if let Some(tx) = previous_tx {
+					!o.status.is_confirmed()
+						&& o.status.latest_spending_tx() == Some(tx)
+						&& o.is_spent_in(tx)
+				} else {
+					matches!(o.status, OutputSpendStatus::PendingInitialBroadcast { .. })
+						&& eligible(o, state.best_block.height)
+				}
+			})
+			.map(|o| (o.descriptor.spendable_outpoint(), &o.descriptor))
+			.collect();
+		// Preserve unconfirmed batches so replacements pay for the same input set.
+		// Rebuild remaining outputs when a batch is no longer complete.
+		let previous_tx = previous_tx.filter(|tx| tx.input.len() == candidates.len());
+		let descriptors: Vec<_> = candidates.into_values().collect();
+		self.spend_outputs(state, &descriptors, destination, feerate, previous_tx)
+	}
+
+	fn output_value(&self, descriptor: &SpendableOutputDescriptor) -> u64 {
+		match descriptor {
+			SpendableOutputDescriptor::StaticOutput { output, .. } => output.value.to_sat(),
+			SpendableOutputDescriptor::DelayedPaymentOutput(output) => output.output.value.to_sat(),
+			SpendableOutputDescriptor::StaticPaymentOutput(output) => output.output.value.to_sat(),
+		}
+	}
+
+	fn sweep_weight(input_count: usize, input_weight: u64, destination: &Script) -> u64 {
+		const OUTPUT_VALUE_SIZE: usize = 8;
+		const TX_VERSION_SIZE: usize = 4;
+		const SINGLE_OUTPUT_COUNT_SIZE: usize = 1;
+		const TX_LOCKTIME_SIZE: usize = 4;
+
+		let output_size =
+			OUTPUT_VALUE_SIZE + VarInt(destination.len() as u64).size() + destination.len();
+		let base_size = TX_VERSION_SIZE
+			+ VarInt(input_count as u64).size()
+			+ SINGLE_OUTPUT_COUNT_SIZE
+			+ output_size
+			+ TX_LOCKTIME_SIZE;
+		base_size as u64 * WITNESS_SCALE_FACTOR as u64 + SEGWIT_MARKER_FLAG_WEIGHT + input_weight
+	}
+
 	fn spend_outputs(
 		&self, sweeper_state: &SweeperState, descriptors: &[&SpendableOutputDescriptor],
-		change_destination_script: ScriptBuf,
-	) -> Result<Transaction, ()> {
-		let tx_feerate =
-			self.fee_estimator.get_est_sat_per_1000_weight(ConfirmationTarget::OutputSpendingFee);
+		change_destination_script: ScriptBuf, tx_feerate: u32, previous_tx: Option<&Transaction>,
+	) -> Result<Option<Transaction>, ()> {
+		if descriptors.is_empty() {
+			return Ok(None);
+		}
+		let input_value = descriptors
+			.iter()
+			.try_fold(0u64, |value, d| value.checked_add(self.output_value(d)))
+			.ok_or(())?;
+		let input_weight: u64 = descriptors
+			.iter()
+			.map(|d| self.output_spender.get_spendable_output_input_weight(d))
+			.sum();
+		let weight =
+			Self::sweep_weight(descriptors.len(), input_weight, &change_destination_script);
+		if let Some(tx) = previous_tx {
+			let output_value: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+			let previous_fee = input_value.checked_sub(output_value).ok_or(())?;
+			if fee_for_weight(tx_feerate, tx.weight().to_wu()) <= previous_fee {
+				return Ok(Some(tx.clone()));
+			}
+			let replacement_fee = previous_fee
+				+ fee_for_weight(INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT as u32, weight);
+			if fee_for_weight(tx_feerate, weight) < replacement_fee {
+				return Ok(Some(tx.clone()));
+			}
+		}
 		let cur_height = sweeper_state.best_block.height;
 		let locktime = Some(LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO));
-		self.output_spender.spend_spendable_outputs(
+		let tx = match self.output_spender.spend_spendable_outputs(
 			descriptors,
 			Vec::new(),
 			change_destination_script,
 			tx_feerate,
 			locktime,
 			&Secp256k1::new(),
-		)
+		) {
+			Ok(tx) => tx,
+			Err(()) if previous_tx.is_some() => return Ok(previous_tx.cloned()),
+			Err(()) => return Err(()),
+		};
+		if let Some(previous_tx) = previous_tx {
+			let previous_fee =
+				input_value - previous_tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+			let fee = input_value - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+			if fee
+				< previous_fee
+					+ fee_for_weight(
+						INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT as u32,
+						tx.weight().to_wu(),
+					) || fee as u128 * previous_tx.weight().to_wu() as u128
+				<= previous_fee as u128 * tx.weight().to_wu() as u128
+			{
+				return Ok(Some(previous_tx.clone()));
+			}
+		}
+		Ok(Some(tx))
 	}
 
 	fn transactions_confirmed_internal(
@@ -988,6 +1076,9 @@ where
 /// required to give their chain data sources (i.e., [`Filter`] implementation) to the respective
 /// constructor.
 ///
+/// Broadcast batches are kept together for fee replacement and rebroadcast unchanged until a
+/// sufficient fee increase is available.
+///
 /// For an asynchronous version of this struct, see [`OutputSweeper`].
 ///
 /// [`Event::SpendableOutputs`]: crate::events::Event::SpendableOutputs
@@ -1221,11 +1312,13 @@ where
 mod tests {
 	use super::*;
 	use crate::chain::transaction::OutPoint;
-	use crate::sign::{ChangeDestinationSource, OutputSpender};
+	use crate::sign::{ChangeDestinationSource, KeysManager, OutputSpender, SignerProvider};
 	use crate::util::async_poll::dummy_waker;
 	use crate::util::logger::Record;
 	use crate::util::native_async::MaybeSend;
-	use crate::util::test_utils::TestStore;
+	use crate::util::test_utils::{
+		TestBroadcaster, TestChainSource, TestFeeEstimator, TestLogger, TestStore,
+	};
 
 	use bitcoin::hashes::Hash as _;
 	use bitcoin::secp256k1::All;
@@ -1236,6 +1329,226 @@ mod tests {
 	use core::pin::pin;
 	use core::sync::atomic::Ordering;
 	use core::task::Poll;
+	use std::sync::Arc;
+
+	struct SweepDestination(Mutex<Result<ScriptBuf, ()>>);
+	impl ChangeDestinationSourceSync for SweepDestination {
+		fn get_change_destination_script(&self) -> Result<ScriptBuf, ()> {
+			self.0.lock().unwrap().clone()
+		}
+	}
+
+	type TestSweeper = OutputSweeperSync<
+		Arc<TestBroadcaster>,
+		Arc<SweepDestination>,
+		Arc<TestFeeEstimator>,
+		Arc<TestChainSource>,
+		Arc<TestStore>,
+		Arc<TestLogger>,
+		Arc<KeysManager<Arc<TestLogger>>>,
+	>;
+
+	fn test_sweeper(feerate: u32) -> TestSweeper {
+		let logger = Arc::new(TestLogger::new());
+		let keys = Arc::new(KeysManager::new(&[42; 32], 0, 0, false, Arc::clone(&logger)));
+		let destination = keys.get_destination_script([0; 32]).unwrap();
+		let broadcaster = Arc::new(TestBroadcaster::new(bitcoin::Network::Testnet));
+		broadcaster.blocks.lock().unwrap()[0].1 = 1_000;
+		OutputSweeperSync::new(
+			BlockLocator::new(BlockHash::all_zeros(), 1_000),
+			broadcaster,
+			Arc::new(TestFeeEstimator::new(feerate)),
+			Some(Arc::new(TestChainSource::new(bitcoin::Network::Testnet))),
+			keys,
+			Arc::new(SweepDestination(Mutex::new(Ok(destination)))),
+			Arc::new(TestStore::new(false)),
+			logger,
+		)
+	}
+
+	fn sweep_descriptor(
+		sweeper: &TestSweeper, index: u16, value: u64,
+	) -> SpendableOutputDescriptor {
+		SpendableOutputDescriptor::StaticOutput {
+			outpoint: OutPoint { txid: Txid::all_zeros(), index },
+			output: TxOut {
+				value: Amount::from_sat(value),
+				script_pubkey: sweeper
+					.sweeper
+					.output_spender
+					.get_destination_script([0; 32])
+					.unwrap(),
+			},
+			channel_keys_id: None,
+		}
+	}
+
+	fn track(sweeper: &TestSweeper, descriptors: Vec<SpendableOutputDescriptor>) {
+		sweeper.track_spendable_outputs(descriptors, None, None, false, None).unwrap();
+	}
+
+	fn next_block(sweeper: &TestSweeper) -> Header {
+		let best = sweeper.current_best_block();
+		let header = Header {
+			version: bitcoin::block::Version::NO_SOFT_FORK_SIGNALLING,
+			prev_blockhash: best.block_hash,
+			merkle_root: bitcoin::hash_types::TxMerkleNode::all_zeros(),
+			time: best.height,
+			bits: bitcoin::pow::CompactTarget::from_consensus(42),
+			nonce: 42,
+		};
+		sweeper.best_block_updated(&header, best.height + 1);
+		sweeper.sweeper.broadcaster.blocks.lock().unwrap()[0].1 = best.height + 1;
+		header
+	}
+
+	#[test]
+	fn sweep_does_not_merge_or_split_broadcast_batches() {
+		let sweeper = test_sweeper(1_000);
+		track(&sweeper, vec![sweep_descriptor(&sweeper, 0, 100_000)]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let first = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		track(&sweeper, vec![sweep_descriptor(&sweeper, 1, 100_000)]);
+		next_block(&sweeper);
+		for _ in 0..3 {
+			sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		}
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert!(
+			txs.iter().all(|tx| tx.input.len() == 1),
+			"New outputs must not be attached to conflicting batches"
+		);
+		assert!(txs.contains(&first), "Rebroadcast the accepted transaction at unchanged fees");
+		assert!(txs.iter().any(|tx| tx.input[0].previous_output.vout == 1));
+	}
+
+	#[test]
+	fn sweep_fee_bumps_cover_the_previous_absolute_fee() {
+		let sweeper = test_sweeper(1_000);
+		track(&sweeper, vec![sweep_descriptor(&sweeper, 0, 100_000)]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let original = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		*sweeper.sweeper.fee_estimator.sat_per_kw.lock().unwrap() = 1_001;
+		next_block(&sweeper);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let replacement = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		let previous_fee = 100_000 - original.output[0].value.to_sat();
+		let replacement_fee = 100_000 - replacement.output[0].value.to_sat();
+		if replacement != original {
+			assert!(
+				replacement_fee
+					>= previous_fee
+						+ crate::chain::chaininterface::fee_for_weight(
+							crate::chain::chaininterface::INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT
+								as u32,
+							replacement.weight().to_wu()
+						),
+				"Replacement must pay for evicting its original transaction"
+			);
+		}
+		*sweeper.sweeper.fee_estimator.sat_per_kw.lock().unwrap() = 2_000;
+		next_block(&sweeper);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let bump = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		assert!(
+			bump.output[0].value < replacement.output[0].value,
+			"Rising fees must produce a usable bump"
+		);
+	}
+
+	#[test]
+	fn sweep_rebuilds_after_a_partial_batch_confirmation() {
+		let sweeper = test_sweeper(1_000);
+		let first = sweep_descriptor(&sweeper, 0, 100_000);
+		let second = sweep_descriptor(&sweeper, 1, 100_000);
+		track(&sweeper, vec![first.clone(), second.clone()]);
+		let script = sweeper.sweeper.output_spender.get_destination_script([0; 32]).unwrap();
+		let batch = sweeper
+			.sweeper
+			.output_spender
+			.spend_spendable_outputs(
+				&[&first, &second],
+				vec![],
+				script.clone(),
+				1_000,
+				None,
+				&Secp256k1::new(),
+			)
+			.unwrap();
+		let external = sweeper
+			.sweeper
+			.output_spender
+			.spend_spendable_outputs(&[&first], vec![], script, 1_000, None, &Secp256k1::new())
+			.unwrap();
+		for output in &mut sweeper.sweeper.sweeper_state.lock().unwrap().outputs {
+			output.status.broadcast(BlockHash::all_zeros(), 1_000, batch.clone());
+		}
+		let header = next_block(&sweeper);
+		sweeper.transactions_confirmed(&header, &[(0, &external)], 1_001);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(txs[0].input.len(), 1);
+		assert_eq!(
+			txs[0].input[0].previous_output,
+			second.spendable_outpoint().into_bitcoin_outpoint()
+		);
+	}
+
+	#[test]
+	fn sweep_reorg_does_not_recombine_split_batches() {
+		let sweeper = test_sweeper(1_000);
+		let descriptors: Vec<_> = (0..3).map(|i| sweep_descriptor(&sweeper, i, 100_000)).collect();
+		track(&sweeper, descriptors.clone());
+		let script = sweeper.sweeper.output_spender.get_destination_script([0; 32]).unwrap();
+		let spend = |descriptors: &[&SpendableOutputDescriptor]| {
+			sweeper
+				.sweeper
+				.output_spender
+				.spend_spendable_outputs(
+					descriptors,
+					vec![],
+					script.clone(),
+					1_000,
+					None,
+					&Secp256k1::new(),
+				)
+				.unwrap()
+		};
+		let original = spend(&descriptors.iter().collect::<Vec<_>>());
+		let external = spend(&[&descriptors[0]]);
+		let split = spend(&[&descriptors[1]]);
+		for output in &mut sweeper.sweeper.sweeper_state.lock().unwrap().outputs {
+			output.status.broadcast(BlockHash::all_zeros(), 1_000, original.clone());
+		}
+		let header = next_block(&sweeper);
+		sweeper.transactions_confirmed(&header, &[(0, &external)], 1_001);
+		{
+			let mut state = sweeper.sweeper.sweeper_state.lock().unwrap();
+			state.outputs[1].status.broadcast(header.block_hash(), 1_001, split.clone());
+			state.outputs.rotate_left(2);
+		}
+		sweeper.transaction_unconfirmed(&external.compute_txid());
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		assert_eq!(
+			txs[0].input.len(),
+			1,
+			"A reorg must not reunite independently broadcast batches"
+		);
+		assert_eq!(txs[0].input[0].previous_output.vout, 2);
+		let outputs = sweeper.tracked_spendable_outputs();
+		assert_eq!(
+			outputs
+				.iter()
+				.find(|o| o.descriptor == descriptors[1])
+				.unwrap()
+				.status
+				.latest_spending_tx(),
+			Some(&split)
+		);
+	}
 
 	struct DummyBroadcaster;
 	impl BroadcasterInterface for DummyBroadcaster {
@@ -1419,9 +1732,18 @@ mod tests {
 		);
 		let waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&waker);
-		assert_eq!(pin!(sweeper.track_spendable_outputs(
-			vec![test_descriptor()], None, None, false, None,
-		)).as_mut().poll(&mut ctx), Poll::Ready(Ok(())));
+		assert_eq!(
+			pin!(sweeper.track_spendable_outputs(
+				vec![test_descriptor()],
+				None,
+				None,
+				false,
+				None,
+			))
+			.as_mut()
+			.poll(&mut ctx),
+			Poll::Ready(Ok(()))
+		);
 
 		let header = Header {
 			version: bitcoin::block::Version::NO_SOFT_FORK_SIGNALLING,

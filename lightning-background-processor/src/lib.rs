@@ -2119,6 +2119,7 @@ mod tests {
 		chain_monitor: Arc<ChainMonitor>,
 		kv_store: Arc<Persister>,
 		tx_broadcaster: Arc<test_utils::TestBroadcaster>,
+		fee_estimator: Arc<test_utils::TestFeeEstimator>,
 		network_graph: Arc<NetworkGraph<Arc<test_utils::TestLogger>>>,
 		logger: Arc<test_utils::TestLogger>,
 		best_block: BlockLocator,
@@ -2568,6 +2569,7 @@ mod tests {
 				chain_monitor,
 				kv_store,
 				tx_broadcaster,
+				fee_estimator,
 				network_graph,
 				logger,
 				best_block,
@@ -3266,7 +3268,7 @@ mod tests {
 			_ => panic!("Unexpected status"),
 		}
 
-		// Check we regenerate and rebroadcast the sweeping tx each block.
+		// Check we rebroadcast the same sweeping tx each block while fees are unchanged.
 		advance_chain(&mut nodes[0], 1);
 		assert_eq!(nodes[0].sweeper.tracked_spendable_outputs().len(), 1);
 		let sweep_tx_1 = wait_for_sweep_tx();
@@ -3277,8 +3279,10 @@ mod tests {
 			},
 			_ => panic!("Unexpected status"),
 		}
-		assert_ne!(sweep_tx_0, sweep_tx_1);
+		assert_eq!(sweep_tx_0, sweep_tx_1);
 
+		// A higher fee estimate must produce a replacement, while older versions remain tracked.
+		*nodes[0].fee_estimator.sat_per_kw.lock().unwrap() *= 2;
 		advance_chain(&mut nodes[0], 1);
 		assert_eq!(nodes[0].sweeper.tracked_spendable_outputs().len(), 1);
 		let sweep_tx_2 = wait_for_sweep_tx();
