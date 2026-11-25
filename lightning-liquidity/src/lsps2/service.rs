@@ -566,15 +566,14 @@ impl OutboundJITChannel {
 		else {
 			return None;
 		};
-		// Recomputed as on interception, from the payment that triggered the open, for state that
+		// Listed only while its channel, once ready, would find a payment to forward.
+		let required_payment_size_msat = self.payment_size_msat.unwrap_or(*opening_fee_msat);
+		let forwardable_msat = payment_queue.peek_greater_than_msat(required_payment_size_msat)?;
+		// Recomputed as on interception, from the payment that would be forwarded, for state that
 		// did not record it.
-		let amt_to_forward_msat = amt_to_forward_msat.or_else(|| {
-			let payment_size_msat =
-				self.payment_size_msat.or_else(|| payment_queue.first_payment_msat())?;
-			Some(payment_size_msat.saturating_sub(*opening_fee_msat))
+		let amt_to_forward_msat = amt_to_forward_msat.unwrap_or_else(|| {
+			self.payment_size_msat.unwrap_or(forwardable_msat).saturating_sub(*opening_fee_msat)
 		});
-		debug_assert!(amt_to_forward_msat.is_some(), "A buy awaiting its channel holds a payment");
-		let amt_to_forward_msat = amt_to_forward_msat?;
 		Some(BuyAwaitingChannel {
 			user_channel_id: self.user_channel_id,
 			intercept_scid,
@@ -695,7 +694,8 @@ impl OutboundJITChannel {
 }
 
 /// A buy whose [`LSPS2ServiceEvent::OpenChannel`] event was emitted but which does not yet have a
-/// channel, as returned by [`LSPS2ServiceHandler::buys_awaiting_channel`].
+/// channel, and which holds a payment to forward once it has, as returned by
+/// [`LSPS2ServiceHandler::buys_awaiting_channel`].
 ///
 /// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1640,7 +1640,13 @@ where
 	}
 
 	/// Returns the buys of `counterparty_node_id` whose [`LSPS2ServiceEvent::OpenChannel`] event
-	/// was emitted but which do not yet have a channel.
+	/// was emitted but which do not yet have a channel, and which hold a payment to forward once
+	/// they have: a whole one if the buy set `payment_size_msat`, one covering the opening fee if
+	/// not.
+	///
+	/// A buy drops a held HTLC once [`Self::htlc_handling_failed`] reports it failed back, e.g., as
+	/// it neared its expiry, and is listed again once such a payment arrives, a retry or any other
+	/// payment to its intercept SCID.
 	///
 	/// [`LSPS2ServiceEvent::OpenChannel`] events are not replayed once handled, so use this to
 	/// resume buys you deferred, e.g., to wait for an existing channel with the client to become
@@ -3305,14 +3311,75 @@ mod tests {
 	#[test]
 	fn a_buy_persisted_before_its_amount_was_recorded_recomputes_it() {
 		let mut entry = pending_open_entry(Some(100_000_000));
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(InterceptedHTLC {
+			intercept_id: InterceptId([1; 32]),
+			expected_outbound_amount_msat: 100_000_000,
+			payment_hash: PaymentHash([1; 32]),
+		});
 		entry.state = OutboundJITChannelState::PendingChannelOpen {
-			payment_queue: PaymentQueue::new(),
+			payment_queue,
 			opening_fee_msat: 10_000_000,
 			amt_to_forward_msat: None,
 		};
 		let awaiting = entry.awaiting_channel(45).unwrap();
 		assert_eq!(awaiting.amt_to_forward_msat, 90_000_000);
 		assert_eq!(awaiting.opening_fee_msat, 10_000_000);
+	}
+
+	#[test]
+	fn a_buy_awaits_its_channel_only_while_it_holds_its_whole_payment() {
+		let intercept_scid = 45;
+		let mut entry = pending_open_entry(Some(100_000_000));
+		let part = |id: u8, amount_msat| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([7; 32]),
+		};
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(part(1, 60_000_000));
+		payment_queue.add_htlc(part(2, 40_000_000));
+		entry.state = OutboundJITChannelState::PendingChannelOpen {
+			payment_queue,
+			opening_fee_msat: 10_000_000,
+			amt_to_forward_msat: Some(90_000_000),
+		};
+		assert!(entry.awaiting_channel(intercept_scid).is_some());
+
+		// LDK failed a part back as it neared its expiry.
+		assert!(entry.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([2; 32])));
+		assert_eq!(entry.awaiting_channel(intercept_scid), None);
+
+		// The payer's retry of the part makes the payment whole again.
+		assert!(entry.htlc_intercepted(part(3, 40_000_000)).unwrap().is_none());
+		assert!(entry.awaiting_channel(intercept_scid).is_some());
+	}
+
+	#[test]
+	fn a_variable_amount_buy_awaits_its_channel_with_any_payment_covering_its_fee() {
+		let intercept_scid = 45;
+		let mut entry = pending_open_entry(None);
+		let htlc = |id: u8, amount_msat| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([id; 32]),
+		};
+		for amt_to_forward_msat in [Some(90_000_000), None] {
+			let mut payment_queue = PaymentQueue::new();
+			payment_queue.add_htlc(htlc(1, 9_000_000));
+			entry.state = OutboundJITChannelState::PendingChannelOpen {
+				payment_queue,
+				opening_fee_msat: 10_000_000,
+				amt_to_forward_msat,
+			};
+			// Below the fee, so channel_ready would have nothing to forward.
+			assert_eq!(entry.awaiting_channel(intercept_scid), None);
+
+			// A smaller retry than the payment the buy was opened for still pays the fee.
+			assert!(entry.htlc_intercepted(htlc(2, 80_000_000)).unwrap().is_none());
+			let awaiting = entry.awaiting_channel(intercept_scid).unwrap();
+			assert_eq!(awaiting.amt_to_forward_msat, amt_to_forward_msat.unwrap_or(70_000_000));
+		}
 	}
 
 	#[test]
