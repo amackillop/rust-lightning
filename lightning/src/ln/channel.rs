@@ -1655,6 +1655,41 @@ where
 		}
 	}
 
+	/// shutdown state returns the state of the channel in its various stages of shutdown
+	pub fn shutdown_state(&self) -> ChannelShutdownState {
+		match &self.phase {
+			ChannelPhase::Funded(chan) => {
+				let context = &chan.context;
+				match context.channel_state {
+					ChannelState::AwaitingChannelReady(_) | ChannelState::ChannelReady(_) => {
+						if context.channel_state.is_local_shutdown_sent()
+							&& !context.channel_state.is_remote_shutdown_sent()
+						{
+							ChannelShutdownState::ShutdownInitiated
+						} else if (context.channel_state.is_local_shutdown_sent()
+							|| context.channel_state.is_remote_shutdown_sent())
+							&& !chan.closing_negotiation_ready()
+						{
+							ChannelShutdownState::ResolvingHTLCs
+						} else if (context.channel_state.is_local_shutdown_sent()
+							|| context.channel_state.is_remote_shutdown_sent())
+							&& chan.closing_negotiation_ready()
+						{
+							ChannelShutdownState::NegotiatingClosingFee
+						} else {
+							ChannelShutdownState::NotShuttingDown
+						}
+					},
+					ChannelState::ShutdownComplete => ChannelShutdownState::ShutdownComplete,
+					_ => ChannelShutdownState::NotShuttingDown,
+				}
+			},
+			// Only funded channels can shut down; unfunded channels are dropped without
+			// exchanging `shutdown` messages.
+			_ => ChannelShutdownState::NotShuttingDown,
+		}
+	}
+
 	pub fn as_unfunded_outbound_v1_mut(&mut self) -> Option<&mut OutboundV1Channel<SP>> {
 		if let ChannelPhase::UnfundedOutboundV1(channel) = &mut self.phase {
 			Some(channel)
@@ -5016,33 +5051,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 	pub fn is_ready_ignoring_shutdown(&self) -> bool {
 		matches!(self.channel_state, ChannelState::ChannelReady(_))
 			&& !self.monitor_pending_channel_ready
-	}
-
-	/// shutdown state returns the state of the channel in its various stages of shutdown
-	pub fn shutdown_state(&self) -> ChannelShutdownState {
-		match self.channel_state {
-			ChannelState::AwaitingChannelReady(_) | ChannelState::ChannelReady(_) => {
-				if self.channel_state.is_local_shutdown_sent()
-					&& !self.channel_state.is_remote_shutdown_sent()
-				{
-					ChannelShutdownState::ShutdownInitiated
-				} else if (self.channel_state.is_local_shutdown_sent()
-					|| self.channel_state.is_remote_shutdown_sent())
-					&& !self.closing_negotiation_ready()
-				{
-					ChannelShutdownState::ResolvingHTLCs
-				} else if (self.channel_state.is_local_shutdown_sent()
-					|| self.channel_state.is_remote_shutdown_sent())
-					&& self.closing_negotiation_ready()
-				{
-					ChannelShutdownState::NegotiatingClosingFee
-				} else {
-					ChannelShutdownState::NotShuttingDown
-				}
-			},
-			ChannelState::ShutdownComplete => ChannelShutdownState::ShutdownComplete,
-			_ => ChannelShutdownState::NotShuttingDown,
-		}
 	}
 
 	fn closing_negotiation_ready(&self) -> bool {
@@ -11486,7 +11494,13 @@ where
 	/// after both sides have exchanged a `shutdown` message and all HTLCs have been drained. At
 	/// this point if we're the funder we should send the initial closing_signed, and in any case
 	/// shutdown should complete within a reasonable timeframe.
+	///
+	/// A pending splice must complete before the channel can be closed cooperatively, as the
+	/// closing transaction has to spend the splice funding output.
 	fn closing_negotiation_ready(&self) -> bool {
+		if self.pending_splice.is_some() {
+			return false;
+		}
 		self.context.closing_negotiation_ready()
 	}
 
@@ -11866,6 +11880,11 @@ where
 			return Err(ChannelError::close(
 				"Remote end sent us a closing_signed while there were still pending HTLCs"
 					.to_owned(),
+			));
+		}
+		if self.pending_splice.is_some() {
+			return Err(ChannelError::close(
+				"Remote end sent us a closing_signed while a splice was still pending".to_owned(),
 			));
 		}
 		if self.context.pending_update_fee.is_some() {
