@@ -1973,6 +1973,29 @@ where
 			.collect()
 	}
 
+	/// Returns the counterparty whose buy with `intercept_scid` awaits a channel, i.e. is listed
+	/// by [`Self::buys_awaiting_channel`].
+	///
+	/// [`Event::HTLCIntercepted`] and [`Event::HTLCHandlingFailed`] name the intercept SCID but not
+	/// the counterparty, so use this to find whose buys to list once a payment to a buy arrives or
+	/// fails back.
+	///
+	/// [`Event::HTLCIntercepted`]: lightning::events::Event::HTLCIntercepted
+	/// [`Event::HTLCHandlingFailed`]: lightning::events::Event::HTLCHandlingFailed
+	pub fn counterparty_awaiting_channel(&self, intercept_scid: u64) -> Option<PublicKey> {
+		let counterparty_node_id =
+			*self.peer_by_intercept_scid.read().unwrap().get(&intercept_scid)?;
+		let outer_state_lock = self.per_peer_state.read().unwrap();
+		let peer_state = outer_state_lock.get(&counterparty_node_id)?.lock().unwrap();
+		let awaiting = peer_state.bound_channel(intercept_scid).is_none()
+			&& peer_state
+				.outbound_channels_by_intercept_scid
+				.get(&intercept_scid)?
+				.awaiting_channel(intercept_scid)
+				.is_some();
+		awaiting.then_some(counterparty_node_id)
+	}
+
 	/// Unbinds a buy from a splice that was never started, leaving the buy awaiting its channel
 	/// with its HTLCs held.
 	///
@@ -3257,6 +3280,13 @@ where
 		&self, counterparty_node_id: &PublicKey,
 	) -> Vec<BuyAwaitingChannel> {
 		self.inner.buys_awaiting_channel(counterparty_node_id)
+	}
+
+	/// Returns the counterparty whose buy with `intercept_scid` awaits a channel.
+	///
+	/// Wraps [`LSPS2ServiceHandler::counterparty_awaiting_channel`].
+	pub fn counterparty_awaiting_channel(&self, intercept_scid: u64) -> Option<PublicKey> {
+		self.inner.counterparty_awaiting_channel(intercept_scid)
 	}
 
 	/// Unbinds a buy from a splice that was never started.

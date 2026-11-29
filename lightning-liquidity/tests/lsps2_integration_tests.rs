@@ -5237,13 +5237,18 @@ fn a_buy_awaits_a_channel_until_it_has_one_or_a_splice() {
 		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 	};
 	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id), vec![awaiting.clone()]);
+	// An intercepted HTLC names the SCID, which finds the client whose buys to list.
+	let awaiting_client = || service_handler.counterparty_awaiting_channel(intercept_scid);
+	assert_eq!(awaiting_client(), Some(client_node_id));
 
 	service_handler.splice_initiated(&client_node_id, 7, &channel_id).unwrap();
 	assert!(service_handler.buys_awaiting_channel(&client_node_id).is_empty());
+	assert_eq!(awaiting_client(), None);
 
 	// A splice that never started leaves the buy awaiting a channel, its HTLCs still held.
 	service_handler.splice_abandoned(&client_node_id, &channel_id).unwrap();
 	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id), vec![awaiting]);
+	assert_eq!(awaiting_client(), Some(client_node_id));
 	assert!(service_node.inner.node.get_and_clear_pending_events().is_empty());
 
 	// Once a splice was negotiated it can't be abandoned, as it may still lock.
@@ -5256,4 +5261,15 @@ fn a_buy_awaits_a_channel_until_it_has_one_or_a_splice() {
 	service_node.inner.node.fail_intercepted_htlc(intercept_id).unwrap();
 	let events = service_node.inner.node.get_and_clear_pending_events();
 	assert!(matches!(events[..], [Event::HTLCHandlingFailed { .. }]));
+
+	// A buy given up on no longer awaits a channel, though its SCID was issued to the client.
+	buy_until_open_channel(&lsps_nodes, promise_secret, 8, "abandoned");
+	let abandoned_scid = service_handler.buys_awaiting_channel(&client_node_id)[0].intercept_scid;
+	assert_eq!(service_handler.counterparty_awaiting_channel(abandoned_scid), Some(client_node_id));
+	service_handler.channel_open_abandoned(&client_node_id, 8).unwrap();
+	assert_eq!(service_handler.counterparty_awaiting_channel(abandoned_scid), None);
+	service_node.inner.node.get_and_clear_pending_events();
+	service_node.inner.node.process_pending_htlc_forwards();
+	service_node.inner.node.get_and_clear_pending_msg_events();
+	service_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
 }
