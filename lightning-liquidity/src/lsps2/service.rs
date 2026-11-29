@@ -22,7 +22,7 @@ use core::task;
 
 use crate::events::EventQueue;
 use crate::lsps0::ser::{
-	LSPSMessage, LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError,
+	LSPSDateTime, LSPSMessage, LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError,
 	JSONRPC_INTERNAL_ERROR_ERROR_CODE, JSONRPC_INTERNAL_ERROR_ERROR_MESSAGE,
 	LSPS0_CLIENT_REJECTED_ERROR_CODE,
 };
@@ -601,6 +601,7 @@ impl OutboundJITChannel {
 			intercept_scid,
 			amt_to_forward_msat,
 			opening_fee_msat: *opening_fee_msat,
+			valid_until: self.opening_fee_params.valid_until,
 		})
 	}
 
@@ -732,6 +733,9 @@ pub struct BuyAwaitingChannel {
 	pub amt_to_forward_msat: u64,
 	/// The fee to skim from the forwarded payment.
 	pub opening_fee_msat: u64,
+	/// The `valid_until` of the buy's `opening_fee_params`, past which a buy still awaiting its
+	/// channel may be failed back, or served by a new channel rather than a splice.
+	pub valid_until: LSPSDateTime,
 }
 
 /// A buy awaiting a splice of a channel with the client.
@@ -3362,8 +3366,6 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	use crate::lsps0::ser::LSPSDateTime;
 
 	use bitcoin::hashes::Hash;
 	use bitcoin::{absolute::LockTime, transaction::Version, Txid};

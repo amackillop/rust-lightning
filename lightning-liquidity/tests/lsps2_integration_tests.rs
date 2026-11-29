@@ -5234,6 +5234,7 @@ fn a_buy_awaits_a_channel_until_it_has_one_or_a_splice() {
 		intercept_scid,
 		amt_to_forward_msat: 999_000,
 		opening_fee_msat: 1_000,
+		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 	};
 	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id), vec![awaiting.clone()]);
 
