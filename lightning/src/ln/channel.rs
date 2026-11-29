@@ -336,6 +336,16 @@ impl InboundHTLCState {
 	}
 }
 
+/// An HTLC queued in the [`ChannelManager`]'s forwards for a channel, not yet added to it.
+///
+/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+pub(super) struct QueuedForwardHTLC {
+	pub(super) amount_msat: u64,
+	pub(super) cltv_expiry: u32,
+	pub(super) payment_hash: PaymentHash,
+	pub(super) skimmed_fee_msat: Option<u64>,
+}
+
 /// Information about the outbound hop for a forwarded HTLC. Useful for generating an accurate
 /// [`Event::PaymentForwarded`] if we need to claim this HTLC post-restart.
 ///
@@ -6533,9 +6543,11 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		inbound_details
 	}
 
-	/// Returns information on all pending outbound HTLCs.
+	/// Returns information on all pending outbound HTLCs, `queued_forwards` included.
 	#[rustfmt::skip]
-	pub fn get_pending_outbound_htlc_details(&self, funding: &FundingScope) -> Vec<OutboundHTLCDetails> {
+	pub fn get_pending_outbound_htlc_details(
+		&self, funding: &FundingScope, queued_forwards: &[QueuedForwardHTLC],
+	) -> Vec<OutboundHTLCDetails> {
 		let mut outbound_details = Vec::new();
 
 		let dust_buffer_feerate = self.get_dust_buffer_feerate(None);
@@ -6572,6 +6584,17 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 					is_dust: amount_msat / 1000 < holder_dust_limit_timeout_sat,
 				});
 			}
+		}
+		for htlc in queued_forwards {
+			outbound_details.push(OutboundHTLCDetails {
+				htlc_id: None,
+				amount_msat: htlc.amount_msat,
+				cltv_expiry: htlc.cltv_expiry,
+				payment_hash: htlc.payment_hash,
+				skimmed_fee_msat: htlc.skimmed_fee_msat,
+				state: Some(OutboundHTLCStateDetails::AwaitingForward),
+				is_dust: htlc.amount_msat / 1000 < holder_dust_limit_timeout_sat,
+			});
 		}
 		outbound_details
 	}

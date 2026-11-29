@@ -61,9 +61,9 @@ use crate::ln::channel::QuiescentError;
 use crate::ln::channel::{
 	self, hold_time_since, Channel, ChannelError, ChannelUpdateStatus, DisconnectResult,
 	FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError, OutboundHop,
-	OutboundV1Channel, PendingV2Channel, ReconnectionMsg, ShutdownResult, SpliceFundingFailed,
-	SpliceFundingPromotion, SpliceRbfAbort, StfuResponse, UpdateFulfillCommitFetch,
-	WithChannelContext,
+	OutboundV1Channel, PendingV2Channel, QueuedForwardHTLC, ReconnectionMsg, ShutdownResult,
+	SpliceFundingFailed, SpliceFundingPromotion, SpliceRbfAbort, StfuResponse,
+	UpdateFulfillCommitFetch, WithChannelContext,
 };
 use crate::ln::channel_state::ChannelDetails;
 use crate::ln::funding::{FundingContribution, FundingTemplate};
@@ -4102,6 +4102,53 @@ impl<
 		Ok(temporary_channel_id)
 	}
 
+	/// The HTLCs queued in `forward_htlcs`, by the channel their short channel id names, only for
+	/// `counterparty_node_id`'s channels if given. Taken before `per_peer_state`, so that listing
+	/// channels never holds both locks.
+	fn queued_forwards_by_channel(
+		&self, counterparty_node_id: Option<&PublicKey>,
+	) -> HashMap<ChannelId, Vec<QueuedForwardHTLC>> {
+		let queued: Vec<(u64, QueuedForwardHTLC)> = self
+			.forward_htlcs
+			.lock()
+			.unwrap()
+			.iter()
+			.flat_map(|(short_channel_id, forwards)| {
+				forwards.iter().filter_map(move |forward| match forward {
+					HTLCForwardInfo::AddHTLC(PendingAddHTLCInfo { forward_info, .. })
+						if matches!(forward_info.routing, PendingHTLCRouting::Forward { .. }) =>
+					{
+						let htlc = QueuedForwardHTLC {
+							amount_msat: forward_info.outgoing_amt_msat,
+							cltv_expiry: forward_info.outgoing_cltv_value,
+							payment_hash: forward_info.payment_hash,
+							skimmed_fee_msat: forward_info.skimmed_fee_msat,
+						};
+						Some((*short_channel_id, htlc))
+					},
+					_ => None,
+				})
+			})
+			.collect();
+		let mut by_channel: HashMap<ChannelId, Vec<QueuedForwardHTLC>> = new_hash_map();
+		if queued.is_empty() {
+			return by_channel;
+		}
+		let short_to_chan_info = self.short_to_chan_info.read().unwrap();
+		for (short_channel_id, htlc) in queued {
+			match short_to_chan_info.get(&short_channel_id) {
+				Some((node_id, channel_id))
+					if counterparty_node_id
+						.map_or(true, |counterparty| counterparty == node_id) =>
+				{
+					by_channel.entry(*channel_id).or_insert_with(Vec::new).push(htlc);
+				},
+				_ => {},
+			}
+		}
+		by_channel
+	}
+
 	fn list_funded_channels_with_filter<
 		Fn: FnMut(&(&InitFeatures, &ChannelId, &Channel<SP>)) -> bool,
 	>(
@@ -4113,6 +4160,7 @@ impl<
 		// unlikely as the `short_to_chan_info` map often contains 2 entries for
 		// the same channel.
 		let mut res = Vec::with_capacity(self.short_to_chan_info.read().unwrap().len());
+		let queued_forwards = self.queued_forwards_by_channel(None);
 		{
 			let best_block_height = self.best_block.read().unwrap().height;
 			let per_peer_state = self.per_peer_state.read().unwrap();
@@ -4132,6 +4180,7 @@ impl<
 						best_block_height,
 						peer_state.latest_features.clone(),
 						&self.fee_estimator,
+						&queued_forwards,
 					)
 				}));
 			}
@@ -4148,6 +4197,7 @@ impl<
 		// unlikely as the `short_to_chan_info` map often contains 2 entries for
 		// the same channel.
 		let mut res = Vec::with_capacity(self.short_to_chan_info.read().unwrap().len());
+		let queued_forwards = self.queued_forwards_by_channel(None);
 		{
 			let best_block_height = self.best_block.read().unwrap().height;
 			let per_peer_state = self.per_peer_state.read().unwrap();
@@ -4160,6 +4210,7 @@ impl<
 						best_block_height,
 						peer_state.latest_features.clone(),
 						&self.fee_estimator,
+						&queued_forwards,
 					);
 					res.push(details);
 				}
@@ -4185,6 +4236,7 @@ impl<
 	pub fn list_channels_with_counterparty(
 		&self, counterparty_node_id: &PublicKey,
 	) -> Vec<ChannelDetails> {
+		let queued_forwards = self.queued_forwards_by_channel(Some(counterparty_node_id));
 		let best_block_height = self.best_block.read().unwrap().height;
 		let per_peer_state = self.per_peer_state.read().unwrap();
 
@@ -4198,6 +4250,7 @@ impl<
 					best_block_height,
 					features.clone(),
 					&self.fee_estimator,
+					&queued_forwards,
 				)
 			};
 			let chan_by_id = peer_state.channel_by_id.iter();
