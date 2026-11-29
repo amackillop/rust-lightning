@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(target_os = "windows")]
@@ -69,7 +71,10 @@ pub(crate) struct FilesystemStoreState {
 
 	// Version counter to ensure that writes are applied in the correct order. It is assumed that read and list
 	// operations aren't sensitive to the order of execution.
+	#[cfg(target_has_atomic = "64")]
 	next_version: AtomicU64,
+	#[cfg(not(target_has_atomic = "64"))]
+	next_version: Mutex<u64>,
 }
 
 impl FilesystemStoreState {
@@ -81,7 +86,10 @@ impl FilesystemStoreState {
 				tmp_file_counter: AtomicUsize::new(0),
 				locks: Mutex::new(HashMap::new()),
 			}),
+			#[cfg(target_has_atomic = "64")]
 			next_version: AtomicU64::new(1),
+			#[cfg(not(target_has_atomic = "64"))]
+			next_version: Mutex::new(1),
 		}
 	}
 
@@ -91,7 +99,14 @@ impl FilesystemStoreState {
 	}
 
 	fn get_new_version_and_lock_ref(&self, dest_file_path: PathBuf) -> (Arc<RwLock<u64>>, u64) {
+		#[cfg(target_has_atomic = "64")]
 		let version = self.next_version.fetch_add(1, Ordering::Relaxed);
+		#[cfg(not(target_has_atomic = "64"))]
+		let version = {
+			let mut counter = self.next_version.lock().unwrap();
+			let next = counter.wrapping_add(1);
+			std::mem::replace(&mut *counter, next)
+		};
 		if version == u64::MAX {
 			panic!("FilesystemStore version counter overflowed");
 		}
