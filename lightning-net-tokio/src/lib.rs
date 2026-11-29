@@ -45,11 +45,15 @@ use std::net::SocketAddr;
 use std::net::TcpStream as StdTcpStream;
 use std::ops::Deref;
 use std::pin::{pin, Pin};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{self, Poll};
 use std::time::Duration;
 
-// A mutex, as some 32-bit targets with std have no 64-bit atomics.
+#[cfg(target_has_atomic = "64")]
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_has_atomic = "64"))]
 static ID_COUNTER: Mutex<u64> = Mutex::new(0);
 
 const CONNECT_OUTBOUND_TIMEOUT: u64 = 10;
@@ -291,10 +295,13 @@ impl Connection {
 		stream.set_nonblocking(true).unwrap();
 		let tokio_stream = Arc::new(TcpStream::from_std(stream).unwrap());
 
+		#[cfg(target_has_atomic = "64")]
+		let id = ID_COUNTER.fetch_add(1, Ordering::AcqRel);
+		#[cfg(not(target_has_atomic = "64"))]
 		let id = {
 			let mut counter = ID_COUNTER.lock().unwrap();
-			*counter += 1;
-			*counter - 1
+			let next = counter.wrapping_add(1);
+			std::mem::replace(&mut *counter, next)
 		};
 		let writer = Some(Arc::clone(&tokio_stream));
 		let conn = Arc::new(Mutex::new(Self {
