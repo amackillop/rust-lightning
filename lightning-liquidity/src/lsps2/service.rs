@@ -42,6 +42,7 @@ use crate::utils::async_poll::dummy_waker;
 
 use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
 use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
+use lightning::ln::channel_state::{SpliceCandidateStatus, SpliceDetails};
 use lightning::ln::channelmanager::{AChannelManager, InterceptId, InterceptedHTLCFailureReason};
 use lightning::ln::msgs::{ErrorAction, LightningError};
 use lightning::ln::types::ChannelId;
@@ -78,6 +79,17 @@ pub struct LSPS2ServiceConfig {
 	///
 	/// Note: If this changes then old promises given out will be considered invalid.
 	pub promise_secret: [u8; 32],
+}
+
+fn channel_blocks_splice_initiation(splice_details: Option<&SpliceDetails>) -> bool {
+	// Allow queueing behind a counterparty-only round under negotiation, but refuse any
+	// negotiated candidate or round carrying our own contribution.
+	splice_details.map_or(false, |details| {
+		details.candidates.iter().any(|candidate| {
+			matches!(candidate.status, SpliceCandidateStatus::Negotiated { .. })
+				|| candidate.contribution.is_some()
+		})
+	})
 }
 
 /// Errors returned by [`LSPS2ServiceHandler`] event-fed and state-mutating handlers.
@@ -256,6 +268,15 @@ enum OutboundJITChannelState {
 		/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 		amt_to_forward_msat: Option<u64>,
 	},
+	/// An existing channel with the counterparty is being spliced to serve this buy.
+	PendingSplice {
+		payment_queue: PaymentQueue,
+		opening_fee_msat: u64,
+		amt_to_forward_msat: Option<u64>,
+		channel_id: ChannelId,
+		splice_id: u128,
+		negotiated: bool,
+	},
 	/// The channel is open and a payment was forwarded while skimming the JIT channel fee.
 	/// No further payments can be forwarded until the pending payment succeeds or fails, as we need
 	/// to know whether the JIT channel fee needs to be skimmed from a next payment or not.
@@ -373,6 +394,10 @@ impl OutboundJITChannelState {
 				};
 				Ok(None)
 			},
+			OutboundJITChannelState::PendingSplice { payment_queue, .. } => {
+				payment_queue.add_htlc(htlc);
+				Ok(None)
+			},
 			OutboundJITChannelState::PendingPaymentForward { payment_queue, .. } => {
 				payment_queue.add_htlc(htlc);
 				Ok(None)
@@ -417,13 +442,78 @@ impl OutboundJITChannelState {
 		}
 	}
 
+	fn splice_initiated(
+		&mut self, channel_id: ChannelId, splice_id: u128,
+	) -> Result<(), ChannelStateError> {
+		match self {
+			OutboundJITChannelState::PendingChannelOpen {
+				payment_queue,
+				opening_fee_msat,
+				amt_to_forward_msat,
+			} => {
+				*self = OutboundJITChannelState::PendingSplice {
+					payment_queue: core::mem::take(payment_queue),
+					opening_fee_msat: *opening_fee_msat,
+					amt_to_forward_msat: *amt_to_forward_msat,
+					channel_id,
+					splice_id,
+					negotiated: false,
+				};
+				Ok(())
+			},
+			state => Err(ChannelStateError(format!(
+				"Splice initiated when JIT channel was in state: {:?}",
+				state
+			))),
+		}
+	}
+
+	fn splice_negotiated(&mut self, channel_id: ChannelId, user_splice_id: u128) -> bool {
+		if let OutboundJITChannelState::PendingSplice {
+			channel_id: bound_channel_id,
+			splice_id,
+			negotiated,
+			..
+		} = self
+		{
+			if *bound_channel_id == channel_id && *splice_id == user_splice_id && !*negotiated {
+				*negotiated = true;
+				return true;
+			}
+		}
+		false
+	}
+
+	fn splice_failed(
+		&mut self, channel_id: ChannelId, user_splice_id: u128,
+	) -> Option<Vec<InterceptedHTLC>> {
+		if let OutboundJITChannelState::PendingSplice {
+			payment_queue,
+			channel_id: bound_channel_id,
+			splice_id,
+			negotiated,
+			..
+		} = self
+		{
+			if *bound_channel_id == channel_id && *splice_id == user_splice_id && !*negotiated {
+				let htlcs = payment_queue.clear();
+				*self = OutboundJITChannelState::PendingInitialPayment {
+					payment_queue: PaymentQueue::new(),
+				};
+				return Some(htlcs);
+			}
+		}
+		None
+	}
+
 	fn channel_ready(
-		&mut self, channel_id: ChannelId, payment_size_msat: &Option<u64>,
+		&mut self, channel_id: ChannelId, user_splice_id: Option<u128>,
+		payment_size_msat: &Option<u64>,
 	) -> Result<Option<ForwardPaymentAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingChannelOpen {
 				payment_queue, opening_fee_msat, ..
-			} => {
+			} if user_splice_id.is_none() => {
 				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
 				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
 				{
@@ -444,6 +534,38 @@ impl OutboundJITChannelState {
 					// Parts can be lost while the channel is being opened. The fee is still owed
 					// and the channel is live, so keep both and wait for the payment to be
 					// completed rather than stranding it here.
+					*self = OutboundJITChannelState::PendingPayment {
+						payment_queue: core::mem::take(payment_queue),
+						opening_fee_msat: *opening_fee_msat,
+						channel_id,
+					};
+					Ok(None)
+				}
+			},
+			OutboundJITChannelState::PendingSplice {
+				payment_queue,
+				opening_fee_msat,
+				channel_id: bound_channel_id,
+				splice_id,
+				..
+			} if *bound_channel_id == channel_id && user_splice_id == Some(*splice_id) => {
+				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
+				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
+				{
+					let fee_payment_htlcs = entry.intercept_ids();
+					let forward_payment = ForwardPaymentAction(
+						channel_id,
+						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+					);
+					*self = OutboundJITChannelState::PendingPaymentForward {
+						payment_queue: core::mem::take(payment_queue),
+						opening_fee_msat: *opening_fee_msat,
+						channel_id,
+						collected_fee_msat: 0,
+						fee_payment_htlcs,
+					};
+					Ok(Some(forward_payment))
+				} else {
 					*self = OutboundJITChannelState::PendingPayment {
 						payment_queue: core::mem::take(payment_queue),
 						opening_fee_msat: *opening_fee_msat,
@@ -572,6 +694,18 @@ impl OutboundJITChannelState {
 			_ => None,
 		}
 	}
+
+	/// The channel currently associated with this buy, if any.
+	fn associated_channel_id(&self) -> Option<ChannelId> {
+		match self {
+			OutboundJITChannelState::PendingInitialPayment { .. }
+			| OutboundJITChannelState::PendingChannelOpen { .. } => None,
+			OutboundJITChannelState::PendingSplice { channel_id, .. }
+			| OutboundJITChannelState::PendingPaymentForward { channel_id, .. }
+			| OutboundJITChannelState::PendingPayment { channel_id, .. }
+			| OutboundJITChannelState::PaymentForwarded { channel_id } => Some(*channel_id),
+		}
+	}
 }
 
 /// The only item of `items`, if there is exactly one.
@@ -603,6 +737,14 @@ impl_writeable_tlv_based_enum!(OutboundJITChannelState,
 	},
 	(8, PaymentForwarded) => {
 		(0, channel_id, required),
+	},
+	(253, PendingSplice) => {
+		(0, payment_queue, required),
+		(1, amt_to_forward_msat, option),
+		(2, opening_fee_msat, required),
+		(4, channel_id, required),
+		(6, splice_id, required),
+		(8, negotiated, (default_value, false)),
 	},
 );
 
@@ -679,6 +821,7 @@ impl OutboundJITChannel {
 		match &mut self.state {
 			OutboundJITChannelState::PendingInitialPayment { payment_queue }
 			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingSplice { payment_queue, .. }
 			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
 			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
 				payment_queue.clear()
@@ -692,10 +835,27 @@ impl OutboundJITChannel {
 		Ok(action)
 	}
 
+	fn splice_initiated(
+		&mut self, channel_id: ChannelId, splice_id: u128,
+	) -> Result<(), LightningError> {
+		self.state.splice_initiated(channel_id, splice_id)?;
+		Ok(())
+	}
+
+	fn splice_negotiated(&mut self, channel_id: ChannelId, user_splice_id: u128) -> bool {
+		self.state.splice_negotiated(channel_id, user_splice_id)
+	}
+
+	fn splice_failed(
+		&mut self, channel_id: ChannelId, user_splice_id: u128,
+	) -> Option<Vec<InterceptedHTLC>> {
+		self.state.splice_failed(channel_id, user_splice_id)
+	}
+
 	fn channel_ready(
-		&mut self, channel_id: ChannelId,
+		&mut self, channel_id: ChannelId, user_splice_id: Option<u128>,
 	) -> Result<Option<ForwardPaymentAction>, LightningError> {
-		let action = self.state.channel_ready(channel_id, &self.payment_size_msat)?;
+		let action = self.state.channel_ready(channel_id, user_splice_id, &self.payment_size_msat)?;
 		Ok(action)
 	}
 
@@ -712,6 +872,7 @@ impl OutboundJITChannel {
 		match &mut self.state {
 			OutboundJITChannelState::PendingInitialPayment { payment_queue }
 			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingSplice { payment_queue, .. }
 			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
 			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
 				payment_queue.retain_htlcs(keep)
@@ -726,6 +887,7 @@ impl OutboundJITChannel {
 		match &self.state {
 			OutboundJITChannelState::PendingInitialPayment { payment_queue }
 			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingSplice { payment_queue, .. }
 			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
 			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
 				payment_queue.num_htlcs() < MAX_PENDING_HTLCS_PER_JIT_CHANNEL
@@ -937,11 +1099,56 @@ impl PeerState {
 
 	/// Whether a buy forwards its fee payment over `channel_id` from before its HTLCs were recorded,
 	/// so that the channel's events can only be matched to it by channel.
-	#[allow(dead_code)]
 	fn carries_unrecorded_fee_payment(&self, channel_id: ChannelId) -> bool {
 		self.outbound_channels_by_intercept_scid
 			.values()
 			.any(|entry| entry.state.fee_payment_over(channel_id).is_some_and(<[_]>::is_empty))
+	}
+
+	/// Whether the channel was opened for a client-trusts-LSP buy whose funding transaction we have
+	/// not broadcast yet. A channel ready before [`LSPS2ServiceHandler::channel_ready`] ran for it
+	/// is found by its `user_channel_id`.
+	fn withholds_funding(&self, channel_id: &ChannelId, user_channel_id: u128) -> bool {
+		self.intercept_scid_by_channel_id
+			.get(channel_id)
+			.or_else(|| self.intercept_scid_by_user_channel_id.get(&user_channel_id))
+			.and_then(|intercept_scid| self.outbound_channels_by_intercept_scid.get(intercept_scid))
+			.is_some_and(|entry| {
+				entry.is_client_trusts_lsp() && !entry.should_broadcast_funding_transaction()
+			})
+	}
+
+	/// Whether any buy is currently bound to a pending splice on `channel_id`.
+	fn has_pending_splice_for_channel(&self, channel_id: ChannelId) -> bool {
+		self.outbound_channels_by_intercept_scid.values().any(|entry| {
+			matches!(
+				entry.state,
+				OutboundJITChannelState::PendingSplice { channel_id: c, .. } if c == channel_id
+			)
+		})
+	}
+
+	/// Whether any buy is currently bound to `splice_id`.
+	fn has_pending_splice_id(&self, splice_id: u128) -> bool {
+		self.outbound_channels_by_intercept_scid.values().any(|entry| {
+			matches!(
+				entry.state,
+				OutboundJITChannelState::PendingSplice { splice_id: s, .. } if s == splice_id
+			)
+		})
+	}
+
+	/// Returns the intercept SCID of the buy awaiting a splice on `channel_id` with
+	/// `user_splice_id`, if any.
+	fn pending_splice_buy_scid(&self, channel_id: ChannelId, user_splice_id: u128) -> Option<u64> {
+		self.outbound_channels_by_intercept_scid.iter().find_map(|(scid, entry)| match entry.state {
+			OutboundJITChannelState::PendingSplice {
+				channel_id: c,
+				splice_id,
+				..
+			} if c == channel_id && splice_id == user_splice_id => Some(*scid),
+			_ => None,
+		})
 	}
 
 	fn pending_requests_and_channels(&self) -> usize {
@@ -1034,7 +1241,9 @@ where
 		let mut peer_by_channel_id = new_hash_map();
 		for (node_id, peer_state) in per_peer_state.iter() {
 			let peer_state_lock = peer_state.lock().unwrap();
-			for (intercept_scid, _) in peer_state_lock.outbound_channels_by_intercept_scid.iter() {
+			for (intercept_scid, entry) in
+				peer_state_lock.outbound_channels_by_intercept_scid.iter()
+			{
 				let res = peer_by_intercept_scid.insert(*intercept_scid, *node_id);
 				debug_assert!(res.is_none(), "Intercept SCIDs should never collide");
 				if res.is_some() {
@@ -1043,16 +1252,28 @@ where
 						"Failed to read LSPS2 peer state due to data inconsistencies: Intercept SCIDs should never collide",
 					));
 				}
+				if let Some(channel_id) = entry.state.associated_channel_id() {
+					if let Some(prev) = peer_by_channel_id.insert(channel_id, *node_id) {
+						if prev != *node_id {
+							debug_assert!(false, "Channel IDs should never collide across peers");
+							return Err(lightning::io::Error::new(
+								lightning::io::ErrorKind::InvalidData,
+								"Failed to read LSPS2 peer state due to data inconsistencies: Channel IDs should never collide",
+							));
+						}
+					}
+				}
 			}
 
 			for (channel_id, _) in peer_state_lock.intercept_scid_by_channel_id.iter() {
-				let res = peer_by_channel_id.insert(*channel_id, *node_id);
-				debug_assert!(res.is_none(), "Channel IDs should never collide");
-				if res.is_some() {
-					return Err(lightning::io::Error::new(
+				if let Some(prev) = peer_by_channel_id.insert(*channel_id, *node_id) {
+					if prev != *node_id {
+						debug_assert!(false, "Channel IDs should never collide across peers");
+						return Err(lightning::io::Error::new(
 							lightning::io::ErrorKind::InvalidData,
 							"Failed to read LSPS2 peer state due to data inconsistencies: Channel IDs should never collide",
-					));
+						));
+					}
 				}
 			}
 		}
@@ -1879,38 +2100,228 @@ where
 		awaiting.then_some(counterparty_node_id)
 	}
 
+	/// Records that an existing ready channel `channel_id` with `counterparty_node_id` is being
+	/// spliced with caller-chosen `user_splice_id` to serve the buy identified by
+	/// `user_channel_id`.
+	///
+	/// Refuses buys under the `client_trusts_lsp` model, channels that are not ready, channels
+	/// whose funding transaction is still withheld, channels carrying a legacy unrecorded fee
+	/// payment, channels with a negotiated splice candidate or a local splice contribution in
+	/// flight, and channels already bound to another buy's pending splice. Allows queueing behind
+	/// a counterparty-only splice round under negotiation.
+	pub async fn splice_initiated(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
+		user_splice_id: u128,
+	) -> Result<(), LSPS2ServiceError> {
+		let channel = self
+			.channel_manager
+			.get_cm()
+			.list_channels_with_counterparty(counterparty_node_id)
+			.into_iter()
+			.find(|channel| channel.channel_id == *channel_id && channel.is_channel_ready)
+			.ok_or_else(|| {
+				LSPS2ServiceError::InvalidState(format!(
+					"Channel {} with counterparty {} is not ready",
+					channel_id, counterparty_node_id
+				))
+			})?;
+
+		if channel_blocks_splice_initiation(channel.splice_details.as_ref()) {
+			return Err(LSPS2ServiceError::InvalidState(format!(
+				"Channel {} already has a negotiated splice or local splice contribution",
+				channel_id
+			)));
+		}
+
+		self.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+			if peer_state.withholds_funding(channel_id, channel.user_channel_id) {
+				return Err(LSPS2ServiceError::InvalidState(format!(
+					"Channel {} has a withheld funding transaction",
+					channel_id
+				)));
+			}
+			if peer_state.carries_unrecorded_fee_payment(*channel_id) {
+				return Err(LSPS2ServiceError::InvalidState(format!(
+					"Channel {} carries an unrecorded fee payment",
+					channel_id
+				)));
+			}
+			if peer_state.has_pending_splice_for_channel(*channel_id) {
+				return Err(LSPS2ServiceError::InvalidState(format!(
+					"Channel {} already has a buy awaiting a splice",
+					channel_id
+				)));
+			}
+			if peer_state.has_pending_splice_id(user_splice_id) {
+				return Err(LSPS2ServiceError::InvalidState(format!(
+					"Splice id {} is already bound to a buy",
+					user_splice_id
+				)));
+			}
+			let intercept_scid = peer_state
+				.intercept_scid_by_user_channel_id
+				.get(&user_channel_id)
+				.copied()
+				.ok_or_else(|| {
+					LSPS2ServiceError::InvalidState(format!(
+						"Could not find a channel with user_channel_id {}",
+						user_channel_id
+					))
+				})?;
+			let jit_channel = peer_state
+				.outbound_channels_by_intercept_scid
+				.get_mut(&intercept_scid)
+				.ok_or_else(|| {
+					LSPS2ServiceError::InvalidState(format!(
+						"Failed to map intercept_scid {} for user_channel_id {} to a channel.",
+						intercept_scid, user_channel_id,
+					))
+				})?;
+			if jit_channel.is_client_trusts_lsp() {
+				return Err(LSPS2ServiceError::InvalidState(
+					"Cannot serve a client_trusts_lsp buy with a splice".to_string(),
+				));
+			}
+			jit_channel.splice_initiated(*channel_id, user_splice_id).map_err(|e| {
+				LSPS2ServiceError::InvalidState(format!("Unable to bind buy to splice: {}", e.err))
+			})?;
+			Ok(PeerStateUpdate::Changed(()))
+		})
+		.await?
+		.ok_or_else(|| {
+			LSPS2ServiceError::InvalidState(format!(
+				"No counterparty state for: {}",
+				counterparty_node_id
+			))
+		})?;
+
+		self.peer_by_channel_id.write().unwrap().insert(*channel_id, *counterparty_node_id);
+		Ok(())
+	}
+
+	/// Forward [`Event::SpliceNegotiated`] event parameters into this function.
+	///
+	/// Marks the matching pending splice as negotiated so a later failure cannot fail back HTLCs
+	/// for a transaction that has already been signed. Foreign or already-recorded events are
+	/// ignored.
+	///
+	/// [`Event::SpliceNegotiated`]: lightning::events::Event::SpliceNegotiated
+	pub async fn splice_negotiated(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		user_splice_id: Option<u128>,
+	) -> Result<(), LSPS2ServiceError> {
+		let Some(user_splice_id) = user_splice_id else {
+			return Ok(());
+		};
+		self.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+			let Some(intercept_scid) =
+				peer_state.pending_splice_buy_scid(*channel_id, user_splice_id)
+			else {
+				return Ok(PeerStateUpdate::Unchanged(()));
+			};
+			let jit_channel = peer_state
+				.outbound_channels_by_intercept_scid
+				.get_mut(&intercept_scid)
+				.expect("pending_splice_buy_scid returned an existing intercept_scid");
+			if jit_channel.splice_negotiated(*channel_id, user_splice_id) {
+				Ok(PeerStateUpdate::Changed(()))
+			} else {
+				Ok(PeerStateUpdate::Unchanged(()))
+			}
+		})
+		.await?;
+		Ok(())
+	}
+
+	/// Forward [`Event::SpliceNegotiationFailed`] event parameters into this function.
+	///
+	/// Resets a matching unnegotiated pending splice back to `PendingInitialPayment`, persisting
+	/// the reset before failing its held HTLCs back with `failure_reason`. Foreign, already-failed,
+	/// or already-negotiated splices are ignored.
+	///
+	/// [`Event::SpliceNegotiationFailed`]: lightning::events::Event::SpliceNegotiationFailed
+	pub async fn splice_failed(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		user_splice_id: Option<u128>, failure_reason: InterceptedHTLCFailureReason,
+	) -> Result<(), LSPS2ServiceError> {
+		let Some(user_splice_id) = user_splice_id else {
+			return Ok(());
+		};
+		let htlcs_to_fail = self
+			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+				let Some(intercept_scid) =
+					peer_state.pending_splice_buy_scid(*channel_id, user_splice_id)
+				else {
+					return Ok(PeerStateUpdate::Unchanged(None));
+				};
+				let jit_channel = peer_state
+					.outbound_channels_by_intercept_scid
+					.get_mut(&intercept_scid)
+					.expect("pending_splice_buy_scid returned an existing intercept_scid");
+				match jit_channel.splice_failed(*channel_id, user_splice_id) {
+					Some(htlcs) => Ok(PeerStateUpdate::Changed(Some(htlcs))),
+					None => Ok(PeerStateUpdate::Unchanged(None)),
+				}
+			})
+			.await?
+			.flatten();
+
+		if let Some(htlcs) = htlcs_to_fail {
+			let channel_manager = self.channel_manager.get_cm();
+			for htlc in htlcs {
+				let _ = channel_manager
+					.fail_intercepted_htlc_with_reason(htlc.intercept_id, failure_reason);
+			}
+		}
+
+		Ok(())
+	}
+
 	/// Forward [`Event::ChannelReady`] event parameters into this function.
 	///
-	/// Will forward the intercepted HTLC if it matches a channel
-	/// we need to forward a payment over otherwise it will be ignored.
+	/// When `user_splice_id` is `Some`, matches strictly a buy awaiting that splice on
+	/// `channel_id`. When `None`, matches a buy awaiting an initial channel open by
+	/// `user_channel_id`. Non-matching or already-applied events are ignored and return `Ok(())`.
 	///
 	/// [`Event::ChannelReady`]: lightning::events::Event::ChannelReady
 	pub async fn channel_ready(
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		user_splice_id: Option<u128>,
 	) -> Result<(), LSPS2ServiceError> {
 		let outcome = self
 			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
-				let Some(intercept_scid) =
-					peer_state.intercept_scid_by_user_channel_id.get(&user_channel_id).copied()
-				else {
-					return Ok(PeerStateUpdate::Unchanged(None));
+				let intercept_scid = match user_splice_id {
+					Some(splice_id) => {
+						let Some(scid) = peer_state.pending_splice_buy_scid(*channel_id, splice_id)
+						else {
+							return Ok(PeerStateUpdate::Unchanged(None));
+						};
+						scid
+					},
+					None => {
+						let Some(scid) = peer_state
+							.intercept_scid_by_user_channel_id
+							.get(&user_channel_id)
+							.copied()
+						else {
+							return Ok(PeerStateUpdate::Unchanged(None));
+						};
+						scid
+					},
 				};
 				let Some(jit_channel) =
 					peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 				else {
 					return Ok(PeerStateUpdate::Unchanged(None));
 				};
-				if matches!(
-					jit_channel.state,
-					OutboundJITChannelState::PendingPaymentForward { channel_id: c, .. }
-						| OutboundJITChannelState::PendingPayment { channel_id: c, .. }
-						| OutboundJITChannelState::PaymentForwarded { channel_id: c }
-						if c == *channel_id
-				) {
+				if user_splice_id.is_none()
+					&& (matches!(jit_channel.state, OutboundJITChannelState::PendingSplice { .. })
+						|| jit_channel.state.associated_channel_id() == Some(*channel_id))
+				{
 					return Ok(PeerStateUpdate::Unchanged(None));
 				}
 				peer_state.intercept_scid_by_channel_id.insert(*channel_id, intercept_scid);
-				let action = jit_channel.channel_ready(*channel_id).map_err(|e| {
+				let action = jit_channel.channel_ready(*channel_id, user_splice_id).map_err(|e| {
 					LSPS2ServiceError::InvalidState(format!(
 						"Failed to transition to channel ready: {}",
 						e.err
@@ -3031,6 +3442,78 @@ where
 	pub fn counterparty_awaiting_channel(&self, intercept_scid: u64) -> Option<PublicKey> {
 		self.inner.counterparty_awaiting_channel(intercept_scid)
 	}
+	/// Records that an existing ready channel is being spliced to serve a buy.
+	///
+	/// Wraps [`LSPS2ServiceHandler::splice_initiated`].
+	pub fn splice_initiated(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
+		user_splice_id: u128,
+	) -> Result<(), LSPS2ServiceError> {
+		let mut fut = pin!(self.inner.splice_initiated(
+			counterparty_node_id,
+			user_channel_id,
+			channel_id,
+			user_splice_id,
+		));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
+	/// Forward [`Event::SpliceNegotiated`] event parameters into this function.
+	///
+	/// Wraps [`LSPS2ServiceHandler::splice_negotiated`].
+	///
+	/// [`Event::SpliceNegotiated`]: lightning::events::Event::SpliceNegotiated
+	pub fn splice_negotiated(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		user_splice_id: Option<u128>,
+	) -> Result<(), LSPS2ServiceError> {
+		let mut fut =
+			pin!(self.inner.splice_negotiated(counterparty_node_id, channel_id, user_splice_id));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
+	/// Forward [`Event::SpliceNegotiationFailed`] event parameters into this function.
+	///
+	/// Wraps [`LSPS2ServiceHandler::splice_failed`].
+	///
+	/// [`Event::SpliceNegotiationFailed`]: lightning::events::Event::SpliceNegotiationFailed
+	pub fn splice_failed(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		user_splice_id: Option<u128>, failure_reason: InterceptedHTLCFailureReason,
+	) -> Result<(), LSPS2ServiceError> {
+		let mut fut = pin!(self.inner.splice_failed(
+			counterparty_node_id,
+			channel_id,
+			user_splice_id,
+			failure_reason,
+		));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
 	/// Forward [`Event::ChannelReady`] event parameters into this function.
 	///
 	/// Wraps [`LSPS2ServiceHandler::channel_ready`].
@@ -3038,9 +3521,14 @@ where
 	/// [`Event::ChannelReady`]: lightning::events::Event::ChannelReady
 	pub fn channel_ready(
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		user_splice_id: Option<u128>,
 	) -> Result<(), LSPS2ServiceError> {
-		let mut fut =
-			pin!(self.inner.channel_ready(user_channel_id, channel_id, counterparty_node_id));
+		let mut fut = pin!(self.inner.channel_ready(
+			user_channel_id,
+			channel_id,
+			counterparty_node_id,
+			user_splice_id,
+		));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
@@ -3229,7 +3717,7 @@ mod tests {
 		// Channel opens, becomes ready, and multipart payment A gets forwarded.
 		{
 			let ForwardPaymentAction(channel_id, payment) =
-				state.channel_ready(ChannelId([200; 32]), &payment_size_msat).unwrap().unwrap();
+				state.channel_ready(ChannelId([200; 32]), None, &payment_size_msat).unwrap().unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
 			assert_eq!(payment.opening_fee_msat, 10_000_000);
 			assert_eq!(
@@ -3396,7 +3884,7 @@ mod tests {
 		// Channel opens, becomes ready, and payment A gets forwarded.
 		{
 			let ForwardPaymentAction(channel_id, payment) =
-				state.channel_ready(ChannelId([200; 32]), &payment_size_msat).unwrap().unwrap();
+				state.channel_ready(ChannelId([200; 32]), None, &payment_size_msat).unwrap().unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
 			assert_eq!(payment.opening_fee_msat, 10_000_000);
 			assert_eq!(
@@ -3524,7 +4012,7 @@ mod tests {
 		assert!(decoded_jit_channel.htlc_intercepted(htlc).unwrap().is_none());
 
 		let ForwardPaymentAction(_, fee_payment) =
-			decoded_jit_channel.channel_ready(ChannelId([3; 32])).unwrap().unwrap();
+			decoded_jit_channel.channel_ready(ChannelId([3; 32]), None).unwrap().unwrap();
 		assert_eq!(fee_payment.htlcs, vec![htlc]);
 	}
 
@@ -3713,7 +4201,7 @@ mod tests {
 			opening_fee_msat: 10_000_000,
 			amt_to_forward_msat: Some(90_000_000),
 		};
-		assert!(entry.channel_ready(channel_id).unwrap().is_some());
+		assert!(entry.channel_ready(channel_id, None).unwrap().is_some());
 		let recorded = vec![InterceptId([1; 32]), InterceptId([2; 32])];
 		assert!(matches!(
 			&entry.state,
@@ -3890,7 +4378,7 @@ mod tests {
 
 		let channel_id = ChannelId([7; 32]);
 		let ForwardPaymentAction(_, fee_payment) =
-			jit_channel.channel_ready(channel_id).unwrap().unwrap();
+			jit_channel.channel_ready(channel_id, None).unwrap().unwrap();
 		assert_eq!(fee_payment.opening_fee_msat, min_fee_msat);
 
 		let followup = jit_channel.htlc_handling_failed().unwrap();
@@ -3976,7 +4464,7 @@ mod tests {
 		));
 
 		let ForwardPaymentAction(_, fee_payment) =
-			jit_channel.channel_ready(ChannelId([200; 32])).unwrap().unwrap();
+			jit_channel.channel_ready(ChannelId([200; 32]), None).unwrap().unwrap();
 		assert_eq!(fee_payment.htlcs, vec![payment(1, 500_000_000, 101)]);
 		assert!(jit_channel.htlc_handling_failed().unwrap().is_none());
 
@@ -4017,7 +4505,7 @@ mod tests {
 
 		let channel_id = ChannelId([200; 32]);
 		let ForwardPaymentAction(_, FeePayment { opening_fee_msat, htlcs }) =
-			jit_channel.channel_ready(channel_id).unwrap().unwrap();
+			jit_channel.channel_ready(channel_id, None).unwrap().unwrap();
 		let skims: Vec<u64> = calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat)
 			.into_iter()
 			.zip(htlcs.iter())
@@ -4164,7 +4652,7 @@ mod tests {
 
 		let channel_id = ChannelId([200; 32]);
 		assert!(
-			jit_channel.channel_ready(channel_id).unwrap().is_none(),
+			jit_channel.channel_ready(channel_id, None).unwrap().is_none(),
 			"A short opening payment must wait rather than fail the channel"
 		);
 
@@ -4216,7 +4704,7 @@ mod tests {
 	#[test]
 	fn test_failure_paths_emit_expected_bolt4_codes() {
 		use lightning::events::Event;
-		use lightning::ln::channelmanager::{PaymentId, MIN_FINAL_CLTV_EXPIRY_DELTA};
+		use lightning::ln::channelmanager::PaymentId;
 		use lightning::ln::functional_test_utils::*;
 		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler};
 		use lightning::ln::onion_utils::LocalHTLCFailureReason;
@@ -4246,12 +4734,7 @@ mod tests {
 		let send_to_intercept = |intercept_scid: u64, amount_msat: u64| {
 			let (payment_hash, payment_secret, _) = nodes[1]
 				.node
-				.create_inbound_payment(
-					None,
-					3600,
-					Some(MIN_FINAL_CLTV_EXPIRY_DELTA + 2),
-					None,
-				)
+				.create_inbound_payment(None, 3600, Some(TEST_FINAL_CLTV as u16), None)
 				.unwrap();
 			let route_hint = RouteHint(vec![RouteHintHop {
 				src_node_id: service_node_id,
@@ -4261,10 +4744,7 @@ mod tests {
 				htlc_minimum_msat: None,
 				htlc_maximum_msat: None,
 			}]);
-			let payment_params = PaymentParameters::from_node_id(
-				client_node_id,
-				(MIN_FINAL_CLTV_EXPIRY_DELTA + 2).into(),
-			)
+			let payment_params = PaymentParameters::from_node_id(client_node_id, TEST_FINAL_CLTV)
 			.with_route_hints(vec![route_hint])
 			.unwrap()
 			.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
@@ -4422,5 +4902,465 @@ mod tests {
 			LocalHTLCFailureReason::UnknownNextPeer,
 			&[],
 		);
+	}
+
+	#[test]
+	fn test_pending_splice_fsm_and_tlv_roundtrip() {
+		let payment_size_msat = Some(500_000_000);
+		let mut jit = OutboundJITChannel::new(payment_size_msat, test_opening_fee_params(), 42, false);
+		let htlc_1 = InterceptedHTLC {
+			intercept_id: InterceptId([1; 32]),
+			expected_outbound_amount_msat: 500_000_000,
+			payment_hash: PaymentHash([10; 32]),
+		};
+		let htlc_2 = InterceptedHTLC {
+			intercept_id: InterceptId([2; 32]),
+			expected_outbound_amount_msat: 100_000_000,
+			payment_hash: PaymentHash([11; 32]),
+		};
+		assert!(matches!(
+			jit.htlc_intercepted(htlc_1).unwrap(),
+			Some(HTLCInterceptedAction::OpenChannel(_))
+		));
+		assert!(jit.awaiting_channel(77).is_some());
+
+		let chan_id = ChannelId([9; 32]);
+		let splice_id = 0xDEAD_BEEF_u128;
+		jit.splice_initiated(chan_id, splice_id).unwrap();
+		assert!(jit.awaiting_channel(77).is_none(), "PendingSplice must not be listed as awaiting");
+		assert_eq!(jit.state.associated_channel_id(), Some(chan_id));
+
+		// Additional HTLCs queue while PendingSplice; retain_htlcs drops matching parts.
+		assert!(jit.htlc_intercepted(htlc_2).unwrap().is_none());
+		assert!(jit.retain_htlcs(|h| h.intercept_id != htlc_2.intercept_id));
+
+		// TLV round-trip preserves PendingSplice (tag 253) both unnegotiated and negotiated.
+		let mut peer_state = PeerState::new();
+		peer_state.insert_outbound_channel(77, jit.clone());
+		peer_state.intercept_scid_by_user_channel_id.insert(42, 77);
+		let decoded = PeerState::read(&mut Cursor::new(peer_state.encode())).unwrap();
+		assert_eq!(decoded.pending_splice_buy_scid(chan_id, splice_id), Some(77));
+
+		// Unnegotiated splice_failed with wrong id is ignored; matching id resets and drains.
+		let mut fail_branch = jit.clone();
+		assert!(fail_branch.splice_failed(chan_id, splice_id + 1).is_none());
+		assert_eq!(fail_branch.splice_failed(chan_id, splice_id).unwrap(), vec![htlc_1]);
+		assert!(fail_branch.is_pending_initial_payment());
+
+		// Wrong channel/splice_id rejected on pure FSM channel_ready.
+		assert!(jit.channel_ready(chan_id, None).is_err());
+		assert!(jit.channel_ready(chan_id, Some(splice_id + 1)).is_err());
+
+		// splice_negotiated sets negotiated=true and blocks subsequent splice_failed.
+		assert!(!jit.splice_negotiated(chan_id, splice_id + 1));
+		assert!(jit.splice_negotiated(chan_id, splice_id));
+		assert!(!jit.splice_negotiated(chan_id, splice_id), "second call is a no-op");
+		assert!(jit.splice_failed(chan_id, splice_id).is_none());
+
+		let mut negotiated_peer = PeerState::new();
+		negotiated_peer.insert_outbound_channel(77, jit.clone());
+		let decoded_neg = PeerState::read(&mut Cursor::new(negotiated_peer.encode())).unwrap();
+		assert!(matches!(
+			decoded_neg.outbound_channels_by_intercept_scid.get(&77).unwrap().state,
+			OutboundJITChannelState::PendingSplice { negotiated: true, splice_id: s, .. }
+			if s == splice_id
+		));
+
+		// Empty queue at splice lock transitions to PendingPayment rather than stranding.
+		let mut drained = jit.clone();
+		assert!(drained.retain_htlcs(|_| false));
+		assert!(drained.channel_ready(chan_id, Some(splice_id)).unwrap().is_none());
+		assert!(matches!(drained.state, OutboundJITChannelState::PendingPayment { channel_id: c, .. } if c == chan_id));
+
+		// Matching splice lock with complete payment transitions to PendingPaymentForward.
+		let fwd = jit.channel_ready(chan_id, Some(splice_id)).unwrap().unwrap();
+		assert_eq!(fwd.0, chan_id);
+		assert_eq!(fwd.1.htlcs, vec![htlc_1]);
+	}
+
+	#[test]
+	fn test_withholds_funding_guard() {
+		let chan_id = ChannelId([5; 32]);
+		let mut peer_state = PeerState::new();
+		let mut jit = OutboundJITChannel::new(Some(100_000_000), test_opening_fee_params(), 43, true);
+		jit.state = OutboundJITChannelState::PaymentForwarded { channel_id: chan_id };
+		peer_state.insert_outbound_channel(12, jit);
+		peer_state.intercept_scid_by_user_channel_id.insert(43, 12);
+
+		// Found by user_channel_id even before channel_ready maps channel_id.
+		assert!(peer_state.withholds_funding(&chan_id, 43));
+
+		peer_state.intercept_scid_by_channel_id.insert(chan_id, 12);
+		let entry = peer_state.outbound_channels_by_intercept_scid.get_mut(&12).unwrap();
+		entry.set_funding_tx(Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![],
+			output: vec![],
+		});
+		assert!(peer_state.withholds_funding(&chan_id, 0));
+		let entry = peer_state.outbound_channels_by_intercept_scid.get_mut(&12).unwrap();
+		entry.set_funding_tx_broadcast_safe(true);
+		assert!(!peer_state.withholds_funding(&chan_id, 0));
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn test_splice_handler_replay_sequences_and_guards() {
+		use alloc::collections::VecDeque;
+		use bitcoin::{Amount, FeeRate, TxOut};
+		use lightning::events::Event;
+		use lightning::ln::channelmanager::PaymentId;
+		use lightning::ln::functional_test_utils::*;
+		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+		use lightning::ln::onion_utils::LocalHTLCFailureReason;
+		use lightning::ln::outbound_payment::RecipientOnionFields;
+		use lightning::routing::gossip::RoutingFees;
+		use lightning::routing::router::{
+			PaymentParameters, RouteHint, RouteHintHop, RouteParameters,
+		};
+		use lightning::util::config::HTLCInterceptionFlags;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+		use lightning::util::wallet_utils::WalletSourceSync;
+
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut service_cfg = test_default_channel_config();
+		service_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+		let mut client_cfg = test_default_channel_config();
+		client_cfg.channel_config.accept_underpaying_htlcs = true;
+		let node_chanmgrs = create_node_chanmgrs(
+			3,
+			&node_cfgs,
+			&[Some(service_cfg), Some(client_cfg), None],
+		);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes_with_value(&nodes, 2, 0, 1_000_000, 0);
+		let (_, _, chan_id, _) =
+			create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+		let height_diff = nodes[0].best_block_info().1 - nodes[2].best_block_info().1;
+		if height_diff > 0 {
+			connect_blocks(&nodes[2], height_diff);
+		}
+
+		let service_node_id = nodes[0].node.get_our_node_id();
+		let client_node_id = nodes[1].node.get_our_node_id();
+		let payer_node_id = nodes[2].node.get_our_node_id();
+
+		let send_to_intercept = |intercept_scid: u64, amount_msat: u64| {
+			let (payment_hash, payment_secret, _) = nodes[1]
+				.node
+				.create_inbound_payment(None, 3600, Some(TEST_FINAL_CLTV as u16), None)
+				.unwrap();
+			let route_hint = RouteHint(vec![RouteHintHop {
+				src_node_id: service_node_id,
+				short_channel_id: intercept_scid,
+				fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+				cltv_expiry_delta: 144,
+				htlc_minimum_msat: None,
+				htlc_maximum_msat: None,
+			}]);
+			let payment_params = PaymentParameters::from_node_id(client_node_id, TEST_FINAL_CLTV)
+			.with_route_hints(vec![route_hint])
+			.unwrap()
+			.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+			.unwrap();
+			let route = get_route(
+				&nodes[2],
+				&RouteParameters::from_payment_params_and_value(payment_params, amount_msat),
+			)
+			.unwrap();
+			nodes[2]
+				.node
+				.send_payment_with_route(
+					route,
+					payment_hash,
+					RecipientOnionFields::secret_only(payment_secret, amount_msat),
+					PaymentId(payment_hash.0),
+				)
+				.unwrap();
+			let ev = {
+				nodes[2].chain_monitor.added_monitors.lock().unwrap().clear();
+				SendEvent::from_event(nodes[2].node.get_and_clear_pending_msg_events().remove(0))
+			};
+			nodes[0].node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+			do_commitment_signed_dance(&nodes[0], &nodes[2], &ev.commitment_msg, false, true);
+			nodes[0].node.process_pending_htlc_forwards();
+			match nodes[0].node.get_and_clear_pending_events().remove(0) {
+				Event::HTLCIntercepted {
+					intercept_id,
+					expected_outbound_amount_msat,
+					inbound_amount_msat,
+					..
+				} => (intercept_id, payment_hash, expected_outbound_amount_msat, inbound_amount_msat),
+				other => panic!("expected HTLCIntercepted, got {:?}", other),
+			}
+		};
+
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let notifier = Arc::new(Notifier::new());
+		let pending_messages = Arc::new(MessageQueue::new(Arc::clone(&notifier)));
+		let pending_events =
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), notifier));
+
+		let mut params = test_opening_fee_params();
+		params.min_fee_msat = 100_000;
+		params.min_payment_size_msat = 1_000_000;
+
+		let scid_1 = nodes[0].node.get_intercept_scid();
+		let scid_2 = nodes[0].node.get_intercept_scid();
+		let mut peer_state = PeerState::new();
+		peer_state.insert_outbound_channel(
+			scid_1,
+			OutboundJITChannel::new(Some(10_000_000), params.clone(), 201, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(201, scid_1);
+		peer_state.insert_outbound_channel(
+			scid_2,
+			OutboundJITChannel::new(Some(10_000_000), params, 202, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(202, scid_2);
+
+		let mut per_peer_state = new_hash_map();
+		per_peer_state.insert(client_node_id, Mutex::new(peer_state));
+		let handler = LSPS2ServiceHandler::new(
+			per_peer_state,
+			pending_messages,
+			pending_events,
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret: [42; 32] },
+		)
+		.unwrap();
+		let sync_handler = LSPS2ServiceHandlerSync::from_inner(&handler);
+
+		// S1: splice_initiated(S1) -> splice_failed(S1) fails HTLC with 0x1007; rebind to S2 ->
+		// stale splice_failed(S1) is ignored.
+		let (id1, hash1, out1, in1) = send_to_intercept(scid_1, 10_000_000);
+		sync_handler.htlc_intercepted(scid_1, id1, out1, hash1, in1).unwrap();
+		sync_handler.splice_initiated(&client_node_id, 201, &chan_id, 111).unwrap();
+		assert!(sync_handler.buys_awaiting_channel(&client_node_id).is_empty());
+		sync_handler
+			.splice_failed(
+				&client_node_id,
+				&chan_id,
+				Some(111),
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.unwrap();
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_updates = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		nodes[2].node.handle_update_fail_htlc(service_node_id, &fail_updates.update_fail_htlcs[0]);
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_updates.commitment_signed, false, false);
+		expect_payment_failed_conditions(
+			&nodes[2],
+			hash1,
+			false,
+			PaymentFailedConditions::new()
+				.blamed_scid(scid_1)
+				.expected_htlc_error_data(LocalHTLCFailureReason::TemporaryChannelFailure, &[0, 0]),
+		);
+
+		// Rebind scid_1 to S2 = 222.
+		let (id2, hash2, out2, in2) = send_to_intercept(scid_1, 10_000_000);
+		sync_handler.htlc_intercepted(scid_1, id2, out2, hash2, in2).unwrap();
+		sync_handler.splice_initiated(&client_node_id, 201, &chan_id, 222).unwrap();
+		// Stale S1 failure and foreign events (S2) leave PendingSplice(222) untouched.
+		sync_handler
+			.splice_failed(
+				&client_node_id,
+				&chan_id,
+				Some(111),
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.unwrap();
+		sync_handler.splice_negotiated(&client_node_id, &chan_id, None).unwrap();
+		sync_handler.splice_negotiated(&client_node_id, &chan_id, Some(999)).unwrap();
+		sync_handler
+			.splice_failed(
+				&client_node_id,
+				&chan_id,
+				None,
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.unwrap();
+		sync_handler.channel_ready(201, &chan_id, &client_node_id, None).unwrap();
+		sync_handler.channel_ready(201, &chan_id, &client_node_id, Some(999)).unwrap();
+		assert!(nodes[0].node.is_intercepted_htlc_pending(id2));
+
+		// S3: splice_negotiated(222) blocks splice_failed(222), then channel_ready(Some(222))
+		// forwards and replays idempotently.
+		sync_handler.splice_negotiated(&client_node_id, &chan_id, Some(222)).unwrap();
+		sync_handler.splice_negotiated(&client_node_id, &chan_id, Some(222)).unwrap();
+		sync_handler
+			.splice_failed(
+				&client_node_id,
+				&chan_id,
+				Some(222),
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.unwrap();
+		assert!(nodes[0].node.is_intercepted_htlc_pending(id2));
+		sync_handler.channel_ready(999_999, &chan_id, &client_node_id, Some(222)).unwrap();
+		assert!(!nodes[0].node.is_intercepted_htlc_pending(id2));
+		sync_handler.channel_ready(999_999, &chan_id, &client_node_id, Some(222)).unwrap();
+
+		// Settle payment 2 so channel is idle again for splice guard tests.
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let pay_ev = SendEvent::from_node(&nodes[0]);
+		nodes[1].node.handle_update_add_htlc(service_node_id, &pay_ev.msgs[0]);
+		do_commitment_signed_dance(&nodes[1], &nodes[0], &pay_ev.commitment_msg, false, true);
+		nodes[1].node.process_pending_htlc_forwards();
+		let preimage2 = match nodes[1].node.get_and_clear_pending_events().remove(0) {
+			Event::PaymentClaimable { purpose, .. } => purpose.preimage().unwrap(),
+			other => panic!("expected PaymentClaimable, got {:?}", other),
+		};
+		nodes[1].node.claim_funds(preimage2);
+		check_added_monitors(&nodes[1], 1);
+		let _ = nodes[1].node.get_and_clear_pending_events();
+		let fulfill_1 = get_htlc_update_msgs(&nodes[1], &service_node_id);
+		nodes[0].node.handle_update_fulfill_htlc(client_node_id, fulfill_1.update_fulfill_htlcs[0].clone());
+		check_added_monitors(&nodes[0], 1);
+		let fulfill_0 = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		do_commitment_signed_dance(&nodes[0], &nodes[1], &fulfill_1.commitment_signed, false, false);
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[2].node.handle_update_fulfill_htlc(service_node_id, fulfill_0.update_fulfill_htlcs[0].clone());
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fulfill_0.commitment_signed, false, false);
+		expect_payment_sent(&nodes[2], preimage2, None, true, true);
+
+		// Guard test: client-only round under negotiation IS allowed; local contribution IS refused.
+		let (id3, hash3, out3, in3) = send_to_intercept(scid_2, 10_000_000);
+		sync_handler.htlc_intercepted(scid_2, id3, out3, hash3, in3).unwrap();
+
+		// Client initiates a splice-out (counterparty-only round on service's side).
+		let splice_out = vec![TxOut {
+			value: Amount::from_sat(50_000),
+			script_pubkey: nodes[1].wallet_source.get_change_script().unwrap(),
+		}];
+		let client_contrib = nodes[1]
+			.node
+			.splice_channel(&chan_id, &service_node_id)
+			.unwrap()
+			.splice_out(splice_out, FeeRate::from_sat_per_kwu(253), FeeRate::MAX)
+			.unwrap();
+		nodes[1]
+			.node
+			.funding_contributed(&chan_id, &service_node_id, client_contrib, None)
+			.unwrap();
+		let stfu_1 = match nodes[1].node.get_and_clear_pending_msg_events().remove(0) {
+			MessageSendEvent::SendStfu { msg, .. } => msg,
+			other => panic!("expected SendStfu, got {:?}", other),
+		};
+		nodes[0].node.handle_stfu(client_node_id, &stfu_1);
+		let stfu_0 = match nodes[0].node.get_and_clear_pending_msg_events().remove(0) {
+			MessageSendEvent::SendStfu { msg, .. } => msg,
+			other => panic!("expected SendStfu, got {:?}", other),
+		};
+		nodes[1].node.handle_stfu(service_node_id, &stfu_0);
+		let splice_init = match nodes[1].node.get_and_clear_pending_msg_events().remove(0) {
+			MessageSendEvent::SendSpliceInit { msg, .. } => msg,
+			other => panic!("expected SendSpliceInit, got {:?}", other),
+		};
+		nodes[0].node.handle_splice_init(client_node_id, &splice_init);
+		let _splice_ack = nodes[0].node.get_and_clear_pending_msg_events();
+
+		// Counterparty-only round under negotiation MUST be allowed.
+		sync_handler.splice_initiated(&client_node_id, 202, &chan_id, 333).unwrap();
+		// Clean up buy 202 back to PendingChannelOpen by failing 333 so we can test refusal.
+		sync_handler
+			.splice_failed(
+				&client_node_id,
+				&chan_id,
+				Some(333),
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.unwrap();
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_u = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		nodes[2].node.handle_update_fail_htlc(service_node_id, &fail_u.update_fail_htlcs[0]);
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_u.commitment_signed, false, false);
+		let _ = nodes[2].node.get_and_clear_pending_events();
+
+		// Abort client round and let service start a local splice (carrying our contribution) ->
+		// splice_initiated MUST refuse it.
+		nodes[0].node.handle_tx_abort(
+			client_node_id,
+			&lightning::ln::msgs::TxAbort { channel_id: chan_id, data: b"abort".to_vec() },
+		);
+		let tx_abort_reply = match nodes[0].node.get_and_clear_pending_msg_events().remove(0) {
+			MessageSendEvent::SendTxAbort { msg, .. } => msg,
+			other => panic!("expected SendTxAbort, got {:?}", other),
+		};
+		nodes[1].node.handle_tx_abort(service_node_id, &tx_abort_reply);
+		let _ = nodes[1].node.get_and_clear_pending_events();
+
+		let (id4, hash4, out4, in4) = send_to_intercept(scid_2, 10_000_000);
+		sync_handler.htlc_intercepted(scid_2, id4, out4, hash4, in4).unwrap();
+
+		let service_splice_out = vec![TxOut {
+			value: Amount::from_sat(50_000),
+			script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+		}];
+		let service_contrib = nodes[0]
+			.node
+			.splice_channel(&chan_id, &client_node_id)
+			.unwrap()
+			.splice_out(service_splice_out, FeeRate::from_sat_per_kwu(253), FeeRate::MAX)
+			.unwrap();
+		nodes[0]
+			.node
+			.funding_contributed(&chan_id, &client_node_id, service_contrib, None)
+			.unwrap();
+		assert!(matches!(
+			sync_handler.splice_initiated(&client_node_id, 202, &chan_id, 444),
+			Err(LSPS2ServiceError::InvalidState(_))
+		));
+		assert_eq!(sync_handler.buys_awaiting_channel(&client_node_id).len(), 1);
+		let _ = nodes[0].node.get_and_clear_pending_msg_events();
+		let _ = nodes[1].node.get_and_clear_pending_msg_events();
+	}
+
+	#[test]
+	fn test_channel_blocks_splice_initiation() {
+		use bitcoin::hashes::Hash;
+		use bitcoin::Txid;
+		use lightning::ln::channel_state::SpliceCandidateDetails;
+
+		assert!(!channel_blocks_splice_initiation(None));
+
+		let counterparty_negotiating = SpliceDetails {
+			candidates: vec![SpliceCandidateDetails {
+				contribution: None,
+				status: SpliceCandidateStatus::ConstructingTransaction {
+					is_initiator: false,
+					funding_feerate_sat_per_1000_weight: 253,
+					new_channel_value_satoshis: 1_000_000,
+				},
+			}],
+			confirmed_candidate: None,
+			received_splice_locked_txid: None,
+		};
+		assert!(!channel_blocks_splice_initiation(Some(&counterparty_negotiating)));
+
+		let negotiated = SpliceDetails {
+			candidates: vec![SpliceCandidateDetails {
+				contribution: None,
+				status: SpliceCandidateStatus::Negotiated {
+					txid: Txid::all_zeros(),
+					new_channel_value_satoshis: 1_000_000,
+				},
+			}],
+			confirmed_candidate: None,
+			received_splice_locked_txid: None,
+		};
+		assert!(channel_blocks_splice_initiation(Some(&negotiated)));
 	}
 }

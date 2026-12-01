@@ -1418,7 +1418,7 @@ fn zero_outgoing_retry_is_failed_back_and_order_preserved() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	service_node.inner.node.process_pending_htlc_forwards();
 
 	let pay_event = take_forward_to_client(&service_node.inner);
@@ -1677,7 +1677,7 @@ fn stale_zero_value_queue_entry_is_failed_back() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	service_node.inner.node.process_pending_htlc_forwards();
 
 	let pay_event = take_forward_to_client(&service_node.inner);
@@ -2931,7 +2931,7 @@ fn client_trusts_lsp_end_to_end_test() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 
 	service_node.inner.node.process_pending_htlc_forwards();
 
@@ -3159,7 +3159,7 @@ fn failed_fee_payment_forward_releases_held_htlcs() {
 	assert!(timed_out, "The held HTLC must time out at the channel manager");
 	assert!(!service_node.inner.node.is_intercepted_htlc_pending(intercept_id));
 
-	let result = service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id);
+	let result = service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None);
 	assert!(result.is_err(), "Failing to forward the fee payment must be reported");
 	assert!(service_node.inner.node.get_and_clear_pending_events().is_empty());
 
@@ -3361,7 +3361,7 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 
 	service_node.inner.node.process_pending_htlc_forwards();
 	check_added_monitors(&service_node.inner, 1);
@@ -4000,7 +4000,7 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 		false,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	service_node.inner.node.process_pending_htlc_forwards();
 
 	// Run forward to client and let client claim. do not notify service handler yet.
@@ -4196,7 +4196,7 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	service_node.inner.node.process_pending_htlc_forwards();
 
 	// Forward to client, but do not claim yet
@@ -4557,7 +4557,7 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 
 	service_node.inner.node.process_pending_htlc_forwards();
 
@@ -4767,7 +4767,7 @@ fn client_trusts_lsp_broadcasts_despite_unforwardable_held_htlc() {
 		true,
 	);
 
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	service_node.inner.node.process_pending_htlc_forwards();
 
 	let pay_event = {
@@ -4913,7 +4913,7 @@ fn non_matching_events_return_ok() {
 	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
 
 	let foreign_channel_id = ChannelId([99; 32]);
-	assert!(service_handler.channel_ready(12345, &foreign_channel_id, &client_node_id).is_ok());
+	assert!(service_handler.channel_ready(12345, &foreign_channel_id, &client_node_id, None).is_ok());
 	assert!(service_handler.channel_closed(foreign_channel_id).is_ok());
 	assert!(service_handler.payment_forwarded(foreign_channel_id, &[], 500).is_ok());
 	assert!(service_handler
@@ -5113,7 +5113,7 @@ fn persist_failure_rolls_back_and_succeeds_on_replay() {
 	// 2. Failing KVStore on channel_ready rolls back and leaves HTLC untouched.
 	service_store.set_fail_writes(true);
 	assert!(matches!(
-		service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id),
+		service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None),
 		Err(LSPS2ServiceError::PersistenceFailed(_))
 	));
 	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id).len(), 1);
@@ -5121,12 +5121,12 @@ fn persist_failure_rolls_back_and_succeeds_on_replay() {
 
 	// Replay once KVStore recovers.
 	service_store.set_fail_writes(false);
-	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).unwrap();
 	assert!(service_handler.buys_awaiting_channel(&client_node_id).is_empty());
 	assert!(!service_inner.node.is_intercepted_htlc_pending(intercept_id));
 
 	// Replaying an already-applied channel_ready returns Ok(()).
-	assert!(service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).is_ok());
+	assert!(service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None).is_ok());
 
 	// Forward & claim payment so we can test payment_forwarded and channel_closed rollback.
 	service_inner.node.process_pending_htlc_forwards();
