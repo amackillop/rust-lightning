@@ -42,7 +42,7 @@ use crate::utils::async_poll::dummy_waker;
 
 use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
 use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
-use lightning::ln::channelmanager::{AChannelManager, InterceptId};
+use lightning::ln::channelmanager::{AChannelManager, InterceptId, InterceptedHTLCFailureReason};
 use lightning::ln::msgs::{ErrorAction, LightningError};
 use lightning::ln::types::ChannelId;
 use lightning::util::errors::APIError;
@@ -667,9 +667,24 @@ impl OutboundJITChannel {
 	fn htlc_intercepted(
 		&mut self, htlc: InterceptedHTLC,
 	) -> Result<Option<HTLCInterceptedAction>, LightningError> {
+		if self.is_prunable() {
+			return Err(ChannelStateError("Opening fee parameters have expired.".to_string()).into());
+		}
 		let action =
 			self.state.htlc_intercepted(&self.opening_fee_params, &self.payment_size_msat, htlc)?;
 		Ok(action)
+	}
+
+	fn clear_payment_queue(&mut self) -> Vec<InterceptedHTLC> {
+		match &mut self.state {
+			OutboundJITChannelState::PendingInitialPayment { payment_queue }
+			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
+			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
+				payment_queue.clear()
+			},
+			OutboundJITChannelState::PaymentForwarded { .. } => Vec::new(),
+		}
 	}
 
 	fn htlc_handling_failed(&mut self) -> Result<Option<ForwardPaymentAction>, LightningError> {
@@ -841,10 +856,15 @@ impl PeerState {
 		});
 	}
 
-	fn prune_expired_request_state(&mut self) {
+	fn prune_expired_request_state(&mut self) -> (Vec<u64>, Vec<InterceptId>) {
+		let mut pruned_scids = Vec::new();
+		let mut htlcs_to_fail = Vec::new();
 		self.outbound_channels_by_intercept_scid.retain(|intercept_scid, entry| {
 			if entry.is_prunable() {
-				// We abort the flow, and prune any data kept.
+				// Drain any partial-MPP HTLCs held before expiry so the caller fails them back.
+				htlcs_to_fail
+					.extend(entry.clear_payment_queue().into_iter().map(|htlc| htlc.intercept_id));
+				pruned_scids.push(*intercept_scid);
 				self.intercept_scid_by_channel_id.retain(|_, iscid| intercept_scid != iscid);
 				self.intercept_scid_by_user_channel_id.retain(|_, iscid| intercept_scid != iscid);
 				self.needs_persist |= true;
@@ -853,6 +873,7 @@ impl PeerState {
 			}
 			true
 		});
+		(pruned_scids, htlcs_to_fail)
 	}
 
 	fn remove_terminal_channel_state(&mut self, channel_id: ChannelId) -> Option<u64> {
@@ -1292,7 +1313,10 @@ where
 		{
 			self.channel_manager
 				.get_cm()
-				.fail_intercepted_htlc(intercept_id)
+				.fail_intercepted_htlc_with_reason(
+					intercept_id,
+					InterceptedHTLCFailureReason::UnknownNextPeer,
+				)
 				.map_err(api_err_to_invalid_state)?;
 			return Err(LSPS2ServiceError::InvalidState(format!(
 				"Intercepted HTLC {} declares {}msat to forward but delivered {}msat; failed back",
@@ -1308,7 +1332,10 @@ where
 			},
 			LimitExceeded,
 			MissingChannel,
-			Rejected(String),
+			Rejected {
+				err: String,
+				to_fail: Vec<InterceptId>,
+			},
 		}
 
 		let htlc = InterceptedHTLC { intercept_id, expected_outbound_amount_msat, payment_hash };
@@ -1334,8 +1361,25 @@ where
 						max_client_to_self_delay,
 					})),
 					Err(e) => {
+						let mut to_fail: Vec<InterceptId> = jit_channel
+							.clear_payment_queue()
+							.into_iter()
+							.map(|h| h.intercept_id)
+							.collect();
+						if !to_fail.contains(&intercept_id) {
+							to_fail.push(intercept_id);
+						}
 						peer_state.outbound_channels_by_intercept_scid.remove(&intercept_scid);
-						Ok(PeerStateUpdate::Changed(InterceptOutcome::Rejected(e.err)))
+						peer_state
+							.intercept_scid_by_channel_id
+							.retain(|_, iscid| *iscid != intercept_scid);
+						peer_state
+							.intercept_scid_by_user_channel_id
+							.retain(|_, iscid| *iscid != intercept_scid);
+						Ok(PeerStateUpdate::Changed(InterceptOutcome::Rejected {
+							err: e.err,
+							to_fail,
+						}))
 					},
 				}
 			})
@@ -1351,18 +1395,25 @@ where
 			InterceptOutcome::LimitExceeded => {
 				self.channel_manager
 					.get_cm()
-					.fail_intercepted_htlc(intercept_id)
+					.fail_intercepted_htlc_with_reason(
+						intercept_id,
+						InterceptedHTLCFailureReason::TemporaryChannelFailure,
+					)
 					.map_err(api_err_to_invalid_state)?;
 				Err(LSPS2ServiceError::InvalidState(format!(
 					"Intercepted HTLC {} exceeds the limit of {} HTLCs held for intercept scid {}; failed back",
 					intercept_id, MAX_PENDING_HTLCS_PER_JIT_CHANNEL, intercept_scid
 				)))
 			},
-			InterceptOutcome::Rejected(err) => {
-				self.channel_manager
-					.get_cm()
-					.fail_intercepted_htlc(intercept_id)
-					.map_err(api_err_to_invalid_state)?;
+			InterceptOutcome::Rejected { err, to_fail } => {
+				self.peer_by_intercept_scid.write().unwrap().remove(&intercept_scid);
+				let channel_manager = self.channel_manager.get_cm();
+				for id in to_fail {
+					let _ = channel_manager.fail_intercepted_htlc_with_reason(
+						id,
+						InterceptedHTLCFailureReason::UnknownNextPeer,
+					);
+				}
 				Err(LSPS2ServiceError::InvalidState(err))
 			},
 			InterceptOutcome::Applied { action, user_channel_id, max_client_to_self_delay } => {
@@ -1613,6 +1664,22 @@ where
 	pub async fn channel_open_abandoned(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
 	) -> Result<(), LSPS2ServiceError> {
+		self.channel_open_abandoned_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			InterceptedHTLCFailureReason::TemporaryChannelFailure,
+		)
+		.await
+	}
+
+	/// Abandons a pending JIT‐open flow for `user_channel_id`, removing all local state and
+	/// failing any held HTLCs back with `failure_reason`.
+	///
+	/// See [`Self::channel_open_abandoned`].
+	pub async fn channel_open_abandoned_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		failure_reason: InterceptedHTLCFailureReason,
+	) -> Result<(), LSPS2ServiceError> {
 		let (intercept_scid, intercepted_htlcs) = self
 			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
 				let intercept_scid = peer_state
@@ -1664,7 +1731,10 @@ where
 
 		self.peer_by_intercept_scid.write().unwrap().remove(&intercept_scid);
 		for htlc in intercepted_htlcs {
-			let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
+			let _ = self
+				.channel_manager
+				.get_cm()
+				.fail_intercepted_htlc_with_reason(htlc.intercept_id, failure_reason);
 		}
 
 		Ok(())
@@ -1674,11 +1744,30 @@ where
 	///
 	/// This function should be called after receiving an [`LSPS2ServiceEvent::OpenChannel`] event
 	/// but only if the channel could not be successfully established. It resets the JIT channel
-	/// state so that the payer may try the payment again.
+	/// state so that the payer may try the payment again, failing held HTLCs with
+	/// [`InterceptedHTLCFailureReason::TemporaryChannelFailure`].
 	///
 	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 	pub async fn channel_open_failed(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+	) -> Result<(), LSPS2ServiceError> {
+		self.channel_open_failed_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			InterceptedHTLCFailureReason::TemporaryChannelFailure,
+		)
+		.await
+	}
+
+	/// Fails intercepted HTLCs backwards with `failure_reason` when a channel open attempt
+	/// fails or expires, resetting the JIT channel state to `PendingInitialPayment`.
+	///
+	/// Use [`InterceptedHTLCFailureReason::TemporaryChannelFailure`] for transient open or
+	/// disconnect failures and [`InterceptedHTLCFailureReason::UnknownNextPeer`] for an expired
+	/// `valid_until` or explicit client rejection.
+	pub async fn channel_open_failed_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		failure_reason: InterceptedHTLCFailureReason,
 	) -> Result<(), LSPS2ServiceError> {
 		let intercepted_htlcs = self
 			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
@@ -1727,7 +1816,10 @@ where
 
 		for htlc in intercepted_htlcs {
 			// A missing intercept has already been released; still reset this LSPS2 state.
-			let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
+			let _ = self
+				.channel_manager
+				.get_cm()
+				.fail_intercepted_htlc_with_reason(htlc.intercept_id, failure_reason);
 		}
 
 		Ok(())
@@ -1857,9 +1949,15 @@ where
 				amount_to_forward_msat,
 			) {
 				// An HTLC that is no longer held has already been failed back.
-				let _ = channel_manager.fail_intercepted_htlc(intercept_id);
+				let _ = channel_manager.fail_intercepted_htlc_with_reason(
+					intercept_id,
+					InterceptedHTLCFailureReason::TemporaryChannelFailure,
+				);
 				for (intercept_id, _) in htlcs {
-					let _ = channel_manager.fail_intercepted_htlc(intercept_id);
+					let _ = channel_manager.fail_intercepted_htlc_with_reason(
+						intercept_id,
+						InterceptedHTLCFailureReason::TemporaryChannelFailure,
+					);
 				}
 				return Err(e);
 			}
@@ -2271,6 +2369,8 @@ where
 		loop {
 			let mut need_remove = Vec::new();
 			let mut need_persist = Vec::new();
+			let mut pruned_scids = Vec::new();
+			let mut expired_htlcs_to_fail = Vec::new();
 
 			{
 				// First build a list of peers to persist and prune with the read lock. This allows
@@ -2278,7 +2378,9 @@ where
 				let outer_state_lock = self.per_peer_state.read().unwrap();
 				for (counterparty_node_id, inner_state_lock) in outer_state_lock.iter() {
 					let mut peer_state_lock = inner_state_lock.lock().unwrap();
-					peer_state_lock.prune_expired_request_state();
+					let (scids, htlcs) = peer_state_lock.prune_expired_request_state();
+					pruned_scids.extend(scids);
+					expired_htlcs_to_fail.extend(htlcs);
 					let is_prunable = peer_state_lock.is_prunable();
 					if is_prunable {
 						need_remove.push(*counterparty_node_id);
@@ -2333,6 +2435,22 @@ where
 				}
 			}
 
+			if !pruned_scids.is_empty() {
+				let mut peer_by_scid = self.peer_by_intercept_scid.write().unwrap();
+				for scid in pruned_scids {
+					peer_by_scid.remove(&scid);
+				}
+			}
+			if !expired_htlcs_to_fail.is_empty() {
+				let channel_manager = self.channel_manager.get_cm();
+				for intercept_id in expired_htlcs_to_fail {
+					let _ = channel_manager.fail_intercepted_htlc_with_reason(
+						intercept_id,
+						InterceptedHTLCFailureReason::UnknownNextPeer,
+					);
+				}
+			}
+
 			if self.persistence_in_flight.fetch_sub(1, Ordering::AcqRel) != 1 {
 				// If another thread incremented the state while we were running we should go
 				// around again, but only once.
@@ -2346,13 +2464,32 @@ where
 	}
 
 	pub(crate) fn peer_disconnected(&self, counterparty_node_id: PublicKey) {
-		let outer_state_lock = self.per_peer_state.read().unwrap();
-		if let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) {
-			let mut peer_state_lock = inner_state_lock.lock().unwrap();
-			// We clean up the peer state, but leave removing the peer entry to the prune logic in
-			// `persist` which removes it from the store.
-			peer_state_lock.prune_pending_requests();
-			peer_state_lock.prune_expired_request_state();
+		let (pruned_scids, expired_htlcs_to_fail) = {
+			let outer_state_lock = self.per_peer_state.read().unwrap();
+			if let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) {
+				let mut peer_state_lock = inner_state_lock.lock().unwrap();
+				// We clean up the peer state, but leave removing the peer entry to the prune logic in
+				// `persist` which removes it from the store.
+				peer_state_lock.prune_pending_requests();
+				peer_state_lock.prune_expired_request_state()
+			} else {
+				(Vec::new(), Vec::new())
+			}
+		};
+		if !pruned_scids.is_empty() {
+			let mut peer_by_scid = self.peer_by_intercept_scid.write().unwrap();
+			for scid in pruned_scids {
+				peer_by_scid.remove(&scid);
+			}
+		}
+		if !expired_htlcs_to_fail.is_empty() {
+			let channel_manager = self.channel_manager.get_cm();
+			for intercept_id in expired_htlcs_to_fail {
+				let _ = channel_manager.fail_intercepted_htlc_with_reason(
+					intercept_id,
+					InterceptedHTLCFailureReason::UnknownNextPeer,
+				);
+			}
 		}
 	}
 
@@ -2810,6 +2947,31 @@ where
 		}
 	}
 
+	/// Abandons a pending JIT‐open flow for `user_channel_id`, failing any held HTLCs back with
+	/// `failure_reason`.
+	///
+	/// Wraps [`LSPS2ServiceHandler::channel_open_abandoned_with_reason`].
+	pub fn channel_open_abandoned_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		failure_reason: InterceptedHTLCFailureReason,
+	) -> Result<(), LSPS2ServiceError> {
+		let mut fut = pin!(self.inner.channel_open_abandoned_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			failure_reason,
+		));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				// In a sync context, we can't wait for the future to complete.
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
 	/// Used to fail intercepted HTLCs backwards when a channel open attempt ultimately fails.
 	///
 	/// Wraps [`LSPS2ServiceHandler::channel_open_failed`].
@@ -2817,6 +2979,31 @@ where
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
 	) -> Result<(), LSPS2ServiceError> {
 		let mut fut = pin!(self.inner.channel_open_failed(counterparty_node_id, user_channel_id));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				// In a sync context, we can't wait for the future to complete.
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
+	/// Fails intercepted HTLCs backwards with `failure_reason` when a channel open attempt fails
+	/// or expires.
+	///
+	/// Wraps [`LSPS2ServiceHandler::channel_open_failed_with_reason`].
+	pub fn channel_open_failed_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		failure_reason: InterceptedHTLCFailureReason,
+	) -> Result<(), LSPS2ServiceError> {
+		let mut fut = pin!(self.inner.channel_open_failed_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			failure_reason,
+		));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
@@ -3989,5 +4176,251 @@ mod tests {
 			},
 			other => panic!("Expected the completed payment to forward, got {:?}", other),
 		}
+	}
+
+	#[cfg(feature = "time")]
+	#[test]
+	fn test_expired_htlc_intercepted_and_prune_drain_partial_mpp() {
+		let mut expired_params = test_opening_fee_params();
+		expired_params.valid_until = LSPSDateTime::from_str("2020-01-01T00:00:00Z").unwrap();
+
+		let mut jit_channel =
+			OutboundJITChannel::new(Some(500_000_000), expired_params.clone(), 42, false);
+		let part_1 = InterceptedHTLC {
+			intercept_id: InterceptId([1; 32]),
+			expected_outbound_amount_msat: 200_000_000,
+			payment_hash: PaymentHash([9; 32]),
+		};
+		assert!(jit_channel.htlc_intercepted(part_1).is_err());
+
+		// Partial MPP already held before valid_until elapsed must be drained on prune (H4).
+		let mut peer_state = PeerState::new();
+		let mut holding_channel =
+			OutboundJITChannel::new(Some(500_000_000), expired_params, 43, false);
+		if let OutboundJITChannelState::PendingInitialPayment { ref mut payment_queue } =
+			holding_channel.state
+		{
+			payment_queue.add_htlc(part_1);
+		}
+		peer_state.insert_outbound_channel(999, holding_channel);
+		peer_state.intercept_scid_by_user_channel_id.insert(43, 999);
+
+		let (pruned_scids, htlcs_to_fail) = peer_state.prune_expired_request_state();
+		assert_eq!(pruned_scids, vec![999]);
+		assert_eq!(htlcs_to_fail, vec![part_1.intercept_id]);
+		assert!(peer_state.outbound_channels_by_intercept_scid.is_empty());
+		assert!(peer_state.intercept_scid_by_user_channel_id.is_empty());
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn test_failure_paths_emit_expected_bolt4_codes() {
+		use lightning::events::Event;
+		use lightning::ln::channelmanager::{PaymentId, MIN_FINAL_CLTV_EXPIRY_DELTA};
+		use lightning::ln::functional_test_utils::*;
+		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler};
+		use lightning::ln::onion_utils::LocalHTLCFailureReason;
+		use lightning::ln::outbound_payment::RecipientOnionFields;
+		use lightning::routing::gossip::RoutingFees;
+		use lightning::routing::router::{
+			PaymentParameters, RouteHint, RouteHintHop, RouteParameters,
+		};
+		use lightning::util::config::HTLCInterceptionFlags;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+		use alloc::collections::VecDeque;
+
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut service_cfg = test_default_channel_config();
+		service_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+		let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[Some(service_cfg), None, None]);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes_with_value(&nodes, 2, 0, 1_000_000, 0);
+
+		let service_node_id = nodes[0].node.get_our_node_id();
+		let client_node_id = nodes[1].node.get_our_node_id();
+		let payer_node_id = nodes[2].node.get_our_node_id();
+
+		let send_to_intercept = |intercept_scid: u64, amount_msat: u64| {
+			let (payment_hash, payment_secret, _) = nodes[1]
+				.node
+				.create_inbound_payment(
+					None,
+					3600,
+					Some(MIN_FINAL_CLTV_EXPIRY_DELTA + 2),
+					None,
+				)
+				.unwrap();
+			let route_hint = RouteHint(vec![RouteHintHop {
+				src_node_id: service_node_id,
+				short_channel_id: intercept_scid,
+				fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+				cltv_expiry_delta: 144,
+				htlc_minimum_msat: None,
+				htlc_maximum_msat: None,
+			}]);
+			let payment_params = PaymentParameters::from_node_id(
+				client_node_id,
+				(MIN_FINAL_CLTV_EXPIRY_DELTA + 2).into(),
+			)
+			.with_route_hints(vec![route_hint])
+			.unwrap()
+			.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+			.unwrap();
+			let route = get_route(
+				&nodes[2],
+				&RouteParameters::from_payment_params_and_value(payment_params, amount_msat),
+			)
+			.unwrap();
+			nodes[2]
+				.node
+				.send_payment_with_route(
+					route,
+					payment_hash,
+					RecipientOnionFields::secret_only(payment_secret, amount_msat),
+					PaymentId(payment_hash.0),
+				)
+				.unwrap();
+			let ev = {
+				nodes[2].chain_monitor.added_monitors.lock().unwrap().clear();
+				SendEvent::from_event(nodes[2].node.get_and_clear_pending_msg_events().remove(0))
+			};
+			nodes[0].node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+			do_commitment_signed_dance(&nodes[0], &nodes[2], &ev.commitment_msg, false, true);
+			nodes[0].node.process_pending_htlc_forwards();
+			match nodes[0].node.get_and_clear_pending_events().remove(0) {
+				Event::HTLCIntercepted {
+					intercept_id,
+					expected_outbound_amount_msat,
+					inbound_amount_msat,
+					..
+				} => (intercept_id, payment_hash, expected_outbound_amount_msat, inbound_amount_msat),
+				other => panic!("expected HTLCIntercepted, got {:?}", other),
+			}
+		};
+
+		let assert_payer_failure =
+			|intercept_scid: u64,
+			 payment_hash: PaymentHash,
+			 expected_reason: LocalHTLCFailureReason,
+			 expected_data: &[u8]| {
+				let _ = nodes[0].node.get_and_clear_pending_events();
+				nodes[0].node.process_pending_htlc_forwards();
+				check_added_monitors(&nodes[0], 1);
+				let updates = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+				nodes[2].node.handle_update_fail_htlc(service_node_id, &updates.update_fail_htlcs[0]);
+				do_commitment_signed_dance(
+					&nodes[2],
+					&nodes[0],
+					&updates.commitment_signed,
+					false,
+					false,
+				);
+				let conditions = PaymentFailedConditions::new()
+					.blamed_scid(intercept_scid)
+					.expected_htlc_error_data(expected_reason, expected_data);
+				expect_payment_failed_conditions(&nodes[2], payment_hash, false, conditions);
+			};
+
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let notifier = Arc::new(Notifier::new());
+		let pending_messages = Arc::new(MessageQueue::new(Arc::clone(&notifier)));
+		let pending_events =
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), notifier));
+
+		let live_scid = nodes[0].node.get_intercept_scid();
+		let expired_intercept_scid = nodes[0].node.get_intercept_scid();
+		let expired_prune_scid = nodes[0].node.get_intercept_scid();
+
+		let mut live_params = test_opening_fee_params();
+		live_params.min_fee_msat = 100_000;
+		live_params.min_payment_size_msat = 1_000_000;
+		let mut expired_params = live_params.clone();
+		expired_params.valid_until = LSPSDateTime::from_str("2020-01-01T00:00:00Z").unwrap();
+
+		let mut peer_state = PeerState::new();
+		peer_state.insert_outbound_channel(
+			live_scid,
+			OutboundJITChannel::new(Some(10_000_000), live_params, 100, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(100, live_scid);
+
+		peer_state.insert_outbound_channel(
+			expired_intercept_scid,
+			OutboundJITChannel::new(Some(10_000_000), expired_params.clone(), 101, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(101, expired_intercept_scid);
+
+		// Pre-populate a partial MPP on expired_prune_scid to verify H4 on peer_disconnected.
+		let (prune_id, prune_hash, prune_out, _) = send_to_intercept(expired_prune_scid, 4_000_000);
+		let mut expired_prune_chan =
+			OutboundJITChannel::new(Some(10_000_000), expired_params, 102, false);
+		if let OutboundJITChannelState::PendingInitialPayment { ref mut payment_queue } =
+			expired_prune_chan.state
+		{
+			payment_queue.add_htlc(InterceptedHTLC {
+				intercept_id: prune_id,
+				expected_outbound_amount_msat: prune_out,
+				payment_hash: prune_hash,
+			});
+		}
+		peer_state.insert_outbound_channel(expired_prune_scid, expired_prune_chan);
+		peer_state.intercept_scid_by_user_channel_id.insert(102, expired_prune_scid);
+
+		let mut per_peer_state = new_hash_map();
+		per_peer_state.insert(client_node_id, Mutex::new(peer_state));
+		let handler = LSPS2ServiceHandler::new(
+			per_peer_state,
+			pending_messages,
+			pending_events,
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret: [42; 32] },
+		)
+		.unwrap();
+		let sync_handler = LSPS2ServiceHandlerSync::from_inner(&handler);
+
+		// 1. channel_open_failed defaults to TemporaryChannelFailure (0x1007 + [0, 0]).
+		let (id1, hash1, out1, in1) = send_to_intercept(live_scid, 10_000_000);
+		sync_handler.htlc_intercepted(live_scid, id1, out1, hash1, in1).unwrap();
+		sync_handler.channel_open_failed(&client_node_id, 100).unwrap();
+		assert_payer_failure(live_scid, hash1, LocalHTLCFailureReason::TemporaryChannelFailure, &[0, 0]);
+
+		// 2. channel_open_failed_with_reason(UnknownNextPeer) emits 0x400a + [].
+		let (id2, hash2, out2, in2) = send_to_intercept(live_scid, 10_000_000);
+		sync_handler.htlc_intercepted(live_scid, id2, out2, hash2, in2).unwrap();
+		sync_handler
+			.channel_open_failed_with_reason(
+				&client_node_id,
+				100,
+				InterceptedHTLCFailureReason::UnknownNextPeer,
+			)
+			.unwrap();
+		assert_payer_failure(live_scid, hash2, LocalHTLCFailureReason::UnknownNextPeer, &[]);
+
+		// 3. htlc_intercepted past valid_until fails with UnknownNextPeer (0x400a + []).
+		let (id3, hash3, out3, in3) = send_to_intercept(expired_intercept_scid, 10_000_000);
+		assert!(matches!(
+			sync_handler.htlc_intercepted(expired_intercept_scid, id3, out3, hash3, in3),
+			Err(LSPS2ServiceError::InvalidState(_))
+		));
+		assert_payer_failure(
+			expired_intercept_scid,
+			hash3,
+			LocalHTLCFailureReason::UnknownNextPeer,
+			&[],
+		);
+
+		// 4. prune_expired_request_state via peer_disconnected fails held partial MPP with 0x400a.
+		handler.peer_disconnected(client_node_id);
+		assert_payer_failure(
+			expired_prune_scid,
+			prune_hash,
+			LocalHTLCFailureReason::UnknownNextPeer,
+			&[],
+		);
 	}
 }
