@@ -80,6 +80,52 @@ pub struct LSPS2ServiceConfig {
 	pub promise_secret: [u8; 32],
 }
 
+/// Errors returned by [`LSPS2ServiceHandler`] event-fed and state-mutating handlers.
+#[derive(Debug)]
+pub enum LSPS2ServiceError {
+	/// The operation could not be applied in the current JIT channel state, or a downstream
+	/// channel manager call failed.
+	InvalidState(String),
+	/// Persisting updated peer state to the [`KVStore`] failed. In-memory state was left
+	/// unchanged so the caller may replay the event once persistence recovers.
+	PersistenceFailed(lightning::io::Error),
+}
+
+impl core::fmt::Display for LSPS2ServiceError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			LSPS2ServiceError::InvalidState(err) => write!(f, "invalid LSPS2 state: {err}"),
+			LSPS2ServiceError::PersistenceFailed(err) => {
+				write!(f, "failed to persist LSPS2 peer state: {err}")
+			},
+		}
+	}
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for LSPS2ServiceError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			LSPS2ServiceError::InvalidState(_) => None,
+			LSPS2ServiceError::PersistenceFailed(err) => Some(err),
+		}
+	}
+}
+
+fn api_err_to_invalid_state(err: APIError) -> LSPS2ServiceError {
+	match err {
+		APIError::APIMisuseError { err }
+		| APIError::ChannelUnavailable { err }
+		| APIError::InvalidRoute { err } => LSPS2ServiceError::InvalidState(err),
+		other => LSPS2ServiceError::InvalidState(format!("{other:?}")),
+	}
+}
+
+enum PeerStateUpdate<T> {
+	Unchanged(T),
+	Changed(T),
+}
+
 /// Information about the initial payment size and JIT channel opening fee.
 /// This will be provided in the `OpenChannel` event.
 #[derive(Clone, Debug, PartialEq)]
@@ -194,7 +240,7 @@ impl_writeable_tlv_based_enum!(TrustModel,
 );
 
 /// The different states a requested JIT channel can be in.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum OutboundJITChannelState {
 	/// The JIT channel SCID was created after a buy request, and we are awaiting an initial payment
 	/// of sufficient size to open the channel.
@@ -560,6 +606,7 @@ impl_writeable_tlv_based_enum!(OutboundJITChannelState,
 	},
 );
 
+#[derive(Clone)]
 struct OutboundJITChannel {
 	state: OutboundJITChannelState,
 	user_channel_id: u128,
@@ -743,6 +790,9 @@ pub(crate) struct PeerState {
 	intercept_scid_by_channel_id: HashMap<ChannelId, u64>,
 	pending_requests: HashMap<LSPSRequestId, LSPS2Request>,
 	needs_persist: bool,
+	/// Monotonic counter bumped on every committed mutation of persisted fields so optimistic
+	/// persist-before-swap updates detect concurrent writers.
+	version: u64,
 }
 
 impl PeerState {
@@ -758,12 +808,25 @@ impl PeerState {
 			intercept_scid_by_user_channel_id,
 			intercept_scid_by_channel_id,
 			needs_persist,
+			version: 0,
+		}
+	}
+
+	fn clone_persistable(&self) -> Self {
+		Self {
+			outbound_channels_by_intercept_scid: self.outbound_channels_by_intercept_scid.clone(),
+			intercept_scid_by_user_channel_id: self.intercept_scid_by_user_channel_id.clone(),
+			intercept_scid_by_channel_id: self.intercept_scid_by_channel_id.clone(),
+			pending_requests: new_hash_map(),
+			needs_persist: false,
+			version: self.version,
 		}
 	}
 
 	fn insert_outbound_channel(&mut self, intercept_scid: u64, channel: OutboundJITChannel) {
 		self.outbound_channels_by_intercept_scid.insert(intercept_scid, channel);
 		self.needs_persist |= true;
+		self.version = self.version.wrapping_add(1);
 	}
 
 	fn prune_pending_requests(&mut self) {
@@ -785,6 +848,7 @@ impl PeerState {
 				self.intercept_scid_by_channel_id.retain(|_, iscid| intercept_scid != iscid);
 				self.intercept_scid_by_user_channel_id.retain(|_, iscid| intercept_scid != iscid);
 				self.needs_persist |= true;
+				self.version = self.version.wrapping_add(1);
 				return false;
 			}
 			true
@@ -807,18 +871,20 @@ impl PeerState {
 		self.intercept_scid_by_channel_id.remove(&channel_id);
 		self.intercept_scid_by_user_channel_id.retain(|_, iscid| *iscid != intercept_scid);
 		self.needs_persist = true;
+		self.version = self.version.wrapping_add(1);
 
 		Some(intercept_scid)
 	}
 
-	/// Returns the buy whose fee payment over `channel_id` an event about `prev_htlcs` reports on.
+	/// Returns the intercept SCID of the buy whose fee payment over `channel_id` an event about
+	/// `prev_htlcs` reports on.
 	///
 	/// Any number of buys can await their fee payment over one channel once it is spliced for later
 	/// buys, and other HTLCs over it are none of theirs. A buy whose HTLCs were not recorded, or an
 	/// event that names none, is matched by channel, but only while that leaves a single buy.
-	fn fee_payment_buy(
-		&mut self, channel_id: ChannelId, prev_htlcs: &[InboundHTLCLocator],
-	) -> Option<&mut OutboundJITChannel> {
+	fn fee_payment_buy_scid(
+		&self, channel_id: ChannelId, prev_htlcs: &[InboundHTLCLocator],
+	) -> Option<u64> {
 		let candidates: Vec<(u64, &[InterceptId])> = self
 			.outbound_channels_by_intercept_scid
 			.iter()
@@ -829,7 +895,7 @@ impl PeerState {
 		}
 		let intercept_ids: Vec<InterceptId> =
 			prev_htlcs.iter().filter_map(InboundHTLCLocator::intercept_id).collect();
-		let intercept_scid = if intercept_ids.is_empty() {
+		if intercept_ids.is_empty() {
 			only(candidates.iter())
 		} else {
 			candidates
@@ -837,7 +903,14 @@ impl PeerState {
 				.find(|(_, recorded)| intercept_ids.iter().any(|id| recorded.contains(id)))
 				.or_else(|| only(candidates.iter().filter(|(_, recorded)| recorded.is_empty())))
 		}
-		.map(|(intercept_scid, _)| *intercept_scid)?;
+		.map(|(intercept_scid, _)| *intercept_scid)
+	}
+
+	/// Returns the buy whose fee payment over `channel_id` an event about `prev_htlcs` reports on.
+	fn fee_payment_buy(
+		&mut self, channel_id: ChannelId, prev_htlcs: &[InboundHTLCLocator],
+	) -> Option<&mut OutboundJITChannel> {
+		let intercept_scid = self.fee_payment_buy_scid(channel_id, prev_htlcs)?;
 		self.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 	}
 
@@ -872,6 +945,7 @@ impl_writeable_tlv_based!(PeerState, {
 	(4, intercept_scid_by_channel_id, required),
 	(_unused, pending_requests, (static_value, new_hash_map())),
 	(_unused, needs_persist, (static_value, false)),
+	(_unused, version, (static_value, 0)),
 });
 
 macro_rules! get_or_insert_peer_state_entry {
@@ -1197,129 +1271,133 @@ where
 	pub async fn htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let event_queue_notifier = self.pending_events.notifier();
-		let mut should_persist = None;
-		let mut forward_result = Ok(());
 
-		if let Some(counterparty_node_id) =
-			self.peer_by_intercept_scid.read().unwrap().get(&intercept_scid)
-		{
-			let outer_state_lock = self.per_peer_state.read().unwrap();
-			match outer_state_lock.get(counterparty_node_id) {
-				Some(inner_state_lock) => {
-					let mut peer_state = inner_state_lock.lock().unwrap();
-					if let Some(jit_channel) =
-						peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
-					{
-						// `expected_outbound_amount_msat` is the `amt_to_forward` of the payer's
-						// own onion, so it says nothing about what actually arrived. Everything
-						// below sizes channel opens and forwards from it, which would let a payer
-						// have us spend our own funds, and a zero-value HTLC would break the
-						// proportional fee split further down. Reject the HTLC here, before the
-						// state machine sees it, so neither the client's JIT channel nor anything
-						// already queued on it is disturbed -- the `Err` arm below would retire
-						// the intercept scid.
-						if expected_outbound_amount_msat == 0
-							|| expected_outbound_amount_msat > inbound_amount_msat
-						{
-							self.channel_manager.get_cm().fail_intercepted_htlc(intercept_id)?;
-							return Err(APIError::APIMisuseError {
-								err: format!(
-									"Intercepted HTLC {} declares {}msat to forward but delivered {}msat; failed back",
-									intercept_id, expected_outbound_amount_msat, inbound_amount_msat
-								),
-							});
-						}
-						// Holding HTLCs costs us state and persistence for every one of them, so
-						// we bound how many a single JIT channel may accumulate. Rejecting the
-						// surplus here, like above, leaves the HTLCs we already hold alone.
-						if !jit_channel.can_queue_htlc(intercept_id) {
-							self.channel_manager.get_cm().fail_intercepted_htlc(intercept_id)?;
-							return Err(APIError::APIMisuseError {
-								err: format!(
-									"Intercepted HTLC {} exceeds the limit of {} HTLCs held for intercept scid {}; failed back",
-									intercept_id, MAX_PENDING_HTLCS_PER_JIT_CHANNEL, intercept_scid
-								),
-							});
-						}
-						should_persist = Some(*counterparty_node_id);
-						let htlc = InterceptedHTLC {
-							intercept_id,
-							expected_outbound_amount_msat,
-							payment_hash,
-						};
-						match jit_channel.htlc_intercepted(htlc) {
-							Ok(Some(HTLCInterceptedAction::OpenChannel(open_channel_params))) => {
-								let event = LSPS2ServiceEvent::OpenChannel {
-									their_network_key: counterparty_node_id.clone(),
-									amt_to_forward_msat: open_channel_params.amt_to_forward_msat,
-									opening_fee_msat: open_channel_params.opening_fee_msat,
-									user_channel_id: jit_channel.user_channel_id,
-									intercept_scid,
-									max_client_to_self_delay: Some(
-										jit_channel.opening_fee_params.max_client_to_self_delay,
-									),
-								};
-								event_queue_notifier.enqueue(event);
-							},
-							Ok(Some(HTLCInterceptedAction::ForwardHTLC(channel_id))) => {
-								forward_result = self.forward_htlcs(
-									counterparty_node_id,
-									&channel_id,
-									[(intercept_id, expected_outbound_amount_msat)],
-								);
-							},
-							Ok(Some(HTLCInterceptedAction::ForwardPayment(
-								channel_id,
-								fee_payment,
-							))) => {
-								forward_result = self.forward_fee_payment(
-									counterparty_node_id,
-									jit_channel,
-									ForwardPaymentAction(channel_id, fee_payment),
-								);
-							},
-							Ok(None) => {},
-							Err(e) => {
-								self.channel_manager
-									.get_cm()
-									.fail_intercepted_htlc(intercept_id)?;
-								peer_state
-									.outbound_channels_by_intercept_scid
-									.remove(&intercept_scid);
-								// TODO: cleanup peer_by_intercept_scid
-								return Err(APIError::APIMisuseError { err: e.err });
-							},
-						}
-					}
-
-					peer_state.needs_persist |= should_persist.is_some();
-				},
-				None => {
-					return Err(APIError::APIMisuseError {
-						err: format!("No counterparty found for scid: {}", intercept_scid),
-					});
-				},
-			}
-		} else {
-			return Err(APIError::APIMisuseError {
-				err: format!("Unknown scid provided: {}", intercept_scid),
-			});
-		}
-
-		if let Some(counterparty_node_id) = should_persist {
-			self.persist_peer_state(counterparty_node_id).await.map_err(|e| {
-				APIError::APIMisuseError {
-					err: format!(
-						"Failed to persist peer state for {}: {}",
-						counterparty_node_id, e
-					),
-				}
+		let counterparty_node_id = self
+			.peer_by_intercept_scid
+			.read()
+			.unwrap()
+			.get(&intercept_scid)
+			.copied()
+			.ok_or_else(|| {
+				LSPS2ServiceError::InvalidState(format!("Unknown scid provided: {intercept_scid}"))
 			})?;
+
+		// `expected_outbound_amount_msat` is the `amt_to_forward` of the payer's own onion, so it
+		// says nothing about what actually arrived. Everything below sizes channel opens and
+		// forwards from it, which would let a payer have us spend our own funds, and a zero-value
+		// HTLC would break the proportional fee split further down. Reject before mutating state.
+		if expected_outbound_amount_msat == 0 || expected_outbound_amount_msat > inbound_amount_msat
+		{
+			self.channel_manager
+				.get_cm()
+				.fail_intercepted_htlc(intercept_id)
+				.map_err(api_err_to_invalid_state)?;
+			return Err(LSPS2ServiceError::InvalidState(format!(
+				"Intercepted HTLC {} declares {}msat to forward but delivered {}msat; failed back",
+				intercept_id, expected_outbound_amount_msat, inbound_amount_msat
+			)));
 		}
 
-		forward_result
+		enum InterceptOutcome {
+			Applied {
+				action: Option<HTLCInterceptedAction>,
+				user_channel_id: u128,
+				max_client_to_self_delay: u32,
+			},
+			LimitExceeded,
+			MissingChannel,
+			Rejected(String),
+		}
+
+		let htlc = InterceptedHTLC { intercept_id, expected_outbound_amount_msat, payment_hash };
+		let outcome = self
+			.persist_peer_state_update(counterparty_node_id, |peer_state| {
+				let Some(jit_channel) =
+					peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
+				else {
+					return Ok(PeerStateUpdate::Unchanged(InterceptOutcome::MissingChannel));
+				};
+				// Bound how many HTLCs a single JIT channel may hold without disturbing those
+				// already queued.
+				if !jit_channel.can_queue_htlc(intercept_id) {
+					return Ok(PeerStateUpdate::Unchanged(InterceptOutcome::LimitExceeded));
+				}
+				let user_channel_id = jit_channel.user_channel_id;
+				let max_client_to_self_delay =
+					jit_channel.opening_fee_params.max_client_to_self_delay;
+				match jit_channel.htlc_intercepted(htlc) {
+					Ok(action) => Ok(PeerStateUpdate::Changed(InterceptOutcome::Applied {
+						action,
+						user_channel_id,
+						max_client_to_self_delay,
+					})),
+					Err(e) => {
+						peer_state.outbound_channels_by_intercept_scid.remove(&intercept_scid);
+						Ok(PeerStateUpdate::Changed(InterceptOutcome::Rejected(e.err)))
+					},
+				}
+			})
+			.await?
+			.ok_or_else(|| {
+				LSPS2ServiceError::InvalidState(format!(
+					"No counterparty found for scid: {intercept_scid}"
+				))
+			})?;
+
+		match outcome {
+			InterceptOutcome::MissingChannel => Ok(()),
+			InterceptOutcome::LimitExceeded => {
+				self.channel_manager
+					.get_cm()
+					.fail_intercepted_htlc(intercept_id)
+					.map_err(api_err_to_invalid_state)?;
+				Err(LSPS2ServiceError::InvalidState(format!(
+					"Intercepted HTLC {} exceeds the limit of {} HTLCs held for intercept scid {}; failed back",
+					intercept_id, MAX_PENDING_HTLCS_PER_JIT_CHANNEL, intercept_scid
+				)))
+			},
+			InterceptOutcome::Rejected(err) => {
+				self.channel_manager
+					.get_cm()
+					.fail_intercepted_htlc(intercept_id)
+					.map_err(api_err_to_invalid_state)?;
+				Err(LSPS2ServiceError::InvalidState(err))
+			},
+			InterceptOutcome::Applied { action, user_channel_id, max_client_to_self_delay } => {
+				match action {
+					Some(HTLCInterceptedAction::OpenChannel(open_channel_params)) => {
+						let event = LSPS2ServiceEvent::OpenChannel {
+							their_network_key: counterparty_node_id,
+							amt_to_forward_msat: open_channel_params.amt_to_forward_msat,
+							opening_fee_msat: open_channel_params.opening_fee_msat,
+							user_channel_id,
+							intercept_scid,
+							max_client_to_self_delay: Some(max_client_to_self_delay),
+						};
+						event_queue_notifier.enqueue(event);
+						Ok(())
+					},
+					Some(HTLCInterceptedAction::ForwardHTLC(channel_id)) => self
+						.forward_htlcs(
+							&counterparty_node_id,
+							&channel_id,
+							[(intercept_id, expected_outbound_amount_msat)],
+						)
+						.map_err(api_err_to_invalid_state),
+					Some(HTLCInterceptedAction::ForwardPayment(channel_id, fee_payment)) => {
+						self.forward_fee_payment(
+							&counterparty_node_id,
+							intercept_scid,
+							ForwardPaymentAction(channel_id, fee_payment),
+						)
+						.await
+					},
+					None => Ok(()),
+				}
+			},
+		}
 	}
 
 	/// Forward [`Event::HTLCHandlingFailed`] event parameter into this function.
@@ -1336,81 +1414,72 @@ where
 	/// [`Event::HTLCHandlingFailed`]: lightning::events::Event::HTLCHandlingFailed
 	pub async fn htlc_handling_failed(
 		&self, failure_type: HTLCHandlingFailureType, prev_htlcs: &[InboundHTLCLocator],
-	) -> Result<(), APIError> {
-		let mut should_persist = None;
-		let mut forward_result = Ok(());
+	) -> Result<(), LSPS2ServiceError> {
 		// The failure names the intercept scid but not the HTLC, so only the HTLCs the channel
 		// manager no longer holds are dropped. Several payments, each split over several HTLCs,
 		// share one intercept scid, and a failure on that scid says nothing about the rest of them.
 		// The HTLC is already failed back by the time we see this, so there is nothing left for us
 		// to fail.
 		if let HTLCHandlingFailureType::InvalidForward { requested_forward_scid } = &failure_type {
-			let peer_by_intercept_scid = self.peer_by_intercept_scid.read().unwrap();
-			if let Some(counterparty_node_id) = peer_by_intercept_scid.get(requested_forward_scid) {
-				let outer_state_lock = self.per_peer_state.read().unwrap();
-				if let Some(inner_state_lock) = outer_state_lock.get(counterparty_node_id) {
-					let mut peer_state = inner_state_lock.lock().unwrap();
-					if let Some(jit_channel) = peer_state
+			let counterparty_node_id = self
+				.peer_by_intercept_scid
+				.read()
+				.unwrap()
+				.get(requested_forward_scid)
+				.copied();
+			if let Some(counterparty_node_id) = counterparty_node_id {
+				let channel_manager = self.channel_manager.get_cm();
+				self.persist_peer_state_update(counterparty_node_id, |peer_state| {
+					let changed = peer_state
 						.outbound_channels_by_intercept_scid
 						.get_mut(requested_forward_scid)
-					{
-						let channel_manager = self.channel_manager.get_cm();
-						if jit_channel.retain_htlcs(|htlc| {
-							channel_manager.is_intercepted_htlc_pending(htlc.intercept_id)
-						}) {
-							should_persist = Some(*counterparty_node_id);
-							peer_state.needs_persist = true;
-						}
+						.is_some_and(|jit_channel| {
+							jit_channel.retain_htlcs(|htlc| {
+								channel_manager.is_intercepted_htlc_pending(htlc.intercept_id)
+							})
+						});
+					if changed {
+						Ok(PeerStateUpdate::Changed(()))
+					} else {
+						Ok(PeerStateUpdate::Unchanged(()))
 					}
-				}
+				})
+				.await?;
 			}
 		}
 		if let HTLCHandlingFailureType::Forward { channel_id, .. } = failure_type {
-			let peer_by_channel_id = self.peer_by_channel_id.read().unwrap();
-			if let Some(counterparty_node_id) = peer_by_channel_id.get(&channel_id) {
-				let outer_state_lock = self.per_peer_state.read().unwrap();
-				match outer_state_lock.get(counterparty_node_id) {
-					Some(inner_state_lock) => {
-						let mut peer_state = inner_state_lock.lock().unwrap();
-						if let Some(jit_channel) =
-							peer_state.fee_payment_buy(channel_id, prev_htlcs)
-						{
-							should_persist = Some(*counterparty_node_id);
-							match jit_channel.htlc_handling_failed() {
-								Ok(Some(forward_payment)) => {
-									forward_result = self.forward_fee_payment(
-										counterparty_node_id,
-										jit_channel,
-										forward_payment,
-									);
-								},
-								Ok(None) => {},
-								Err(e) => {
-									forward_result = Err(APIError::APIMisuseError {
-										err: format!("Unable to fail HTLC: {}.", e.err),
-									});
-								},
-							}
-						}
-						peer_state.needs_persist |= should_persist.is_some();
-					},
-					None => {},
+			let counterparty_node_id =
+				self.peer_by_channel_id.read().unwrap().get(&channel_id).copied();
+			if let Some(counterparty_node_id) = counterparty_node_id {
+				let next_forward = self
+					.persist_peer_state_update(counterparty_node_id, |peer_state| {
+						let Some(intercept_scid) =
+							peer_state.fee_payment_buy_scid(channel_id, prev_htlcs)
+						else {
+							return Ok(PeerStateUpdate::Unchanged(None));
+						};
+						let jit_channel = peer_state
+							.outbound_channels_by_intercept_scid
+							.get_mut(&intercept_scid)
+							.expect("fee_payment_buy_scid returned an existing intercept_scid");
+						let action = jit_channel.htlc_handling_failed().map_err(|e| {
+							LSPS2ServiceError::InvalidState(format!(
+								"Unable to fail HTLC: {}.",
+								e.err
+							))
+						})?;
+						Ok(PeerStateUpdate::Changed(action.map(|a| (intercept_scid, a))))
+					})
+					.await?
+					.flatten();
+				if let Some((intercept_scid, forward_payment)) = next_forward {
+					self.forward_fee_payment(&counterparty_node_id, intercept_scid, forward_payment)
+						.await?;
 				}
 			}
 		}
 
-		if let Some(counterparty_node_id) = should_persist {
-			self.persist_peer_state(counterparty_node_id).await.map_err(|e| {
-				APIError::APIMisuseError {
-					err: format!(
-						"Failed to persist peer state for {}: {}",
-						counterparty_node_id, e
-					),
-				}
-			})?;
-		}
-
-		forward_result
+		Ok(())
 	}
 
 	/// Forward [`Event::PaymentForwarded`] event parameter into this function.
@@ -1436,75 +1505,60 @@ where
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub async fn payment_forwarded(
 		&self, next_channel_id: ChannelId, prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: u64,
-	) -> Result<(), APIError> {
-		let mut should_persist = None;
-		let mut forward_err = None;
-		if let Some(counterparty_node_id) =
-			self.peer_by_channel_id.read().unwrap().get(&next_channel_id)
+	) -> Result<(), LSPS2ServiceError> {
+		let counterparty_node_id =
+			self.peer_by_channel_id.read().unwrap().get(&next_channel_id).copied();
+		let Some(counterparty_node_id) = counterparty_node_id else {
+			return Ok(());
+		};
+
+		let forward_htlcs_action = self
+			.persist_peer_state_update(counterparty_node_id, |peer_state| {
+				if let Some(jit_channel) = peer_state.fee_payment_buy(next_channel_id, prev_htlcs) {
+					let action = jit_channel.payment_forwarded(skimmed_fee_msat).map_err(|e| {
+						LSPS2ServiceError::InvalidState(format!(
+							"Forwarded payment was not applicable for JIT channel: {}",
+							e.err
+						))
+					})?;
+					Ok(PeerStateUpdate::Changed(action))
+				} else {
+					Ok(PeerStateUpdate::Unchanged(None))
+				}
+			})
+			.await?
+			.flatten();
+
+		// Retried on every forward over the channel, e.g. after the client reconnects.
 		{
 			let outer_state_lock = self.per_peer_state.read().unwrap();
-			match outer_state_lock.get(counterparty_node_id) {
-				Some(inner_state_lock) => {
-					let mut peer_state = inner_state_lock.lock().unwrap();
-					if let Some(jit_channel) =
-						peer_state.fee_payment_buy(next_channel_id, prev_htlcs)
-					{
-						should_persist = Some(*counterparty_node_id);
-						match jit_channel.payment_forwarded(skimmed_fee_msat) {
-							Ok(Some(ForwardHTLCsAction(channel_id, htlcs))) => {
-								// The fee is paid, so a failed forward must not block finalizing.
-								for htlc in htlcs {
-									if let Err(e) =
-										self.channel_manager.get_cm().forward_intercepted_htlc(
-											htlc.intercept_id,
-											&channel_id,
-											*counterparty_node_id,
-											htlc.expected_outbound_amount_msat,
-										) {
-										forward_err.get_or_insert(e);
-									}
-								}
-							},
-							Ok(None) => {},
-							Err(e) => {
-								return Err(APIError::APIMisuseError {
-									err: format!(
-										"Forwarded payment was not applicable for JIT channel: {}",
-										e.err
-									),
-								})
-							},
-						}
+			if let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) {
+				let peer_state = inner_state_lock.lock().unwrap();
+				for jit_channel in peer_state.outbound_channels_by_intercept_scid.values() {
+					if jit_channel.get_channel_id() == Some(next_channel_id) {
+						self.broadcast_funding_transaction_if_applies(jit_channel);
 					}
-					// Retried on every forward over the channel, e.g. after the client reconnects.
-					for jit_channel in peer_state.outbound_channels_by_intercept_scid.values() {
-						if jit_channel.get_channel_id() == Some(next_channel_id) {
-							self.broadcast_funding_transaction_if_applies(jit_channel);
-						}
-					}
-					peer_state.needs_persist |= should_persist.is_some();
-				},
-				None => {
-					return Err(APIError::APIMisuseError {
-						err: format!("No counterparty state for: {}", counterparty_node_id),
-					});
-				},
+				}
 			}
 		}
 
-		if let Some(counterparty_node_id) = should_persist {
-			self.persist_peer_state(counterparty_node_id).await.map_err(|e| {
-				APIError::APIMisuseError {
-					err: format!(
-						"Failed to persist peer state for {}: {}",
-						counterparty_node_id, e
-					),
+		let mut forward_err = None;
+		if let Some(ForwardHTLCsAction(channel_id, htlcs)) = forward_htlcs_action {
+			// The fee is paid, so a failed forward must not block finalizing.
+			for htlc in htlcs {
+				if let Err(e) = self.channel_manager.get_cm().forward_intercepted_htlc(
+					htlc.intercept_id,
+					&channel_id,
+					counterparty_node_id,
+					htlc.expected_outbound_amount_msat,
+				) {
+					forward_err.get_or_insert(e);
 				}
-			})?;
+			}
 		}
 
 		match forward_err {
-			Some(e) => Err(e),
+			Some(e) => Err(api_err_to_invalid_state(e)),
 			None => Ok(()),
 		}
 	}
@@ -1514,35 +1568,26 @@ where
 	/// Will prune terminal JIT channel state once the corresponding channel has closed.
 	///
 	/// [`Event::ChannelClosed`]: lightning::events::Event::ChannelClosed
-	pub async fn channel_closed(&self, channel_id: ChannelId) -> Result<(), APIError> {
+	pub async fn channel_closed(&self, channel_id: ChannelId) -> Result<(), LSPS2ServiceError> {
 		let counterparty_node_id =
 			self.peer_by_channel_id.read().unwrap().get(&channel_id).copied();
 		let Some(counterparty_node_id) = counterparty_node_id else {
 			return Ok(());
 		};
 
-		let removed_intercept_scid = {
-			let outer_state_lock = self.per_peer_state.read().unwrap();
-			match outer_state_lock.get(&counterparty_node_id) {
-				Some(inner_state_lock) => {
-					let mut peer_state = inner_state_lock.lock().unwrap();
-					peer_state.remove_terminal_channel_state(channel_id)
-				},
-				None => None,
-			}
-		};
+		let removed_intercept_scid = self
+			.persist_peer_state_update(counterparty_node_id, |peer_state| {
+				match peer_state.remove_terminal_channel_state(channel_id) {
+					Some(intercept_scid) => Ok(PeerStateUpdate::Changed(Some(intercept_scid))),
+					None => Ok(PeerStateUpdate::Unchanged(None)),
+				}
+			})
+			.await?
+			.flatten();
 
 		if let Some(intercept_scid) = removed_intercept_scid {
 			self.peer_by_intercept_scid.write().unwrap().remove(&intercept_scid);
 			self.peer_by_channel_id.write().unwrap().remove(&channel_id);
-			self.persist_peer_state(counterparty_node_id).await.map_err(|e| {
-				APIError::APIMisuseError {
-					err: format!(
-						"Failed to persist peer state after channel {} closed: {}",
-						channel_id, e
-					),
-				}
-			})?;
 		}
 
 		Ok(())
@@ -1567,63 +1612,60 @@ where
 	/// separately.
 	pub async fn channel_open_abandoned(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
-	) -> Result<(), APIError> {
-		{
-			let outer_state_lock = self.per_peer_state.read().unwrap();
-			let inner_state_lock = outer_state_lock.get(counterparty_node_id).ok_or_else(|| {
-				APIError::APIMisuseError {
-					err: format!("No counterparty state for: {}", counterparty_node_id),
-				}
+	) -> Result<(), LSPS2ServiceError> {
+		let (intercept_scid, intercepted_htlcs) = self
+			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+				let intercept_scid = peer_state
+					.intercept_scid_by_user_channel_id
+					.get(&user_channel_id)
+					.copied()
+					.ok_or_else(|| {
+						LSPS2ServiceError::InvalidState(format!(
+							"Could not find a channel with user_channel_id {}",
+							user_channel_id
+						))
+					})?;
+
+				let jit_channel = peer_state
+					.outbound_channels_by_intercept_scid
+					.get_mut(&intercept_scid)
+					.ok_or_else(|| {
+						LSPS2ServiceError::InvalidState(format!(
+							"Failed to map intercept_scid {} for user_channel_id {} to a channel.",
+							intercept_scid, user_channel_id,
+						))
+					})?;
+
+				let intercepted_htlcs = match &mut jit_channel.state {
+					OutboundJITChannelState::PendingInitialPayment { payment_queue }
+					| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. } => {
+						payment_queue.clear()
+					},
+					_ => {
+						return Err(LSPS2ServiceError::InvalidState(
+							"Cannot abandon channel open after channel creation or payment forwarding"
+								.to_string(),
+						));
+					},
+				};
+
+				peer_state.intercept_scid_by_user_channel_id.remove(&user_channel_id);
+				peer_state.outbound_channels_by_intercept_scid.remove(&intercept_scid);
+				peer_state.intercept_scid_by_channel_id.retain(|_, &mut scid| scid != intercept_scid);
+				Ok(PeerStateUpdate::Changed((intercept_scid, intercepted_htlcs)))
+			})
+			.await?
+			.ok_or_else(|| {
+				LSPS2ServiceError::InvalidState(format!(
+					"No counterparty state for: {}",
+					counterparty_node_id
+				))
 			})?;
-			let mut peer_state = inner_state_lock.lock().unwrap();
 
-			let intercept_scid = peer_state
-				.intercept_scid_by_user_channel_id
-				.get(&user_channel_id)
-				.copied()
-				.ok_or_else(|| APIError::APIMisuseError {
-					err: format!(
-						"Could not find a channel with user_channel_id {}",
-						user_channel_id
-					),
-				})?;
-
-			let jit_channel = peer_state
-				.outbound_channels_by_intercept_scid
-				.get_mut(&intercept_scid)
-				.ok_or_else(|| APIError::APIMisuseError {
-					err: format!(
-						"Failed to map intercept_scid {} for user_channel_id {} to a channel.",
-						intercept_scid, user_channel_id,
-					),
-				})?;
-
-			let intercepted_htlcs = match &mut jit_channel.state {
-				OutboundJITChannelState::PendingInitialPayment { payment_queue }
-				| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. } => payment_queue.clear(),
-				_ => {
-					return Err(APIError::APIMisuseError {
-						err: "Cannot abandon channel open after channel creation or payment forwarding"
-							.to_string(),
-					});
-				},
-			};
-
-			for htlc in intercepted_htlcs {
-				let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
-			}
-
-			peer_state.intercept_scid_by_user_channel_id.remove(&user_channel_id);
-			peer_state.outbound_channels_by_intercept_scid.remove(&intercept_scid);
-			peer_state.intercept_scid_by_channel_id.retain(|_, &mut scid| scid != intercept_scid);
-			peer_state.needs_persist |= true;
+		self.peer_by_intercept_scid.write().unwrap().remove(&intercept_scid);
+		for htlc in intercepted_htlcs {
+			let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
 		}
-
-		self.persist_peer_state(*counterparty_node_id).await.map_err(|e| {
-			APIError::APIMisuseError {
-				err: format!("Failed to persist peer state for {}: {}", counterparty_node_id, e),
-			}
-		})?;
 
 		Ok(())
 	}
@@ -1637,64 +1679,56 @@ where
 	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 	pub async fn channel_open_failed(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
-	) -> Result<(), APIError> {
-		{
-			let outer_state_lock = self.per_peer_state.read().unwrap();
+	) -> Result<(), LSPS2ServiceError> {
+		let intercepted_htlcs = self
+			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+				let intercept_scid = peer_state
+					.intercept_scid_by_user_channel_id
+					.get(&user_channel_id)
+					.copied()
+					.ok_or_else(|| {
+						LSPS2ServiceError::InvalidState(format!(
+							"Could not find a channel with user_channel_id {}",
+							user_channel_id
+						))
+					})?;
 
-			let inner_state_lock = outer_state_lock.get(counterparty_node_id).ok_or_else(|| {
-				APIError::APIMisuseError {
-					err: format!("No counterparty state for: {}", counterparty_node_id),
+				let jit_channel = peer_state
+					.outbound_channels_by_intercept_scid
+					.get_mut(&intercept_scid)
+					.ok_or_else(|| {
+						LSPS2ServiceError::InvalidState(format!(
+							"Failed to map intercept_scid {} for user_channel_id {} to a channel.",
+							intercept_scid, user_channel_id,
+						))
+					})?;
+
+				if let OutboundJITChannelState::PendingChannelOpen { payment_queue, .. } =
+					&mut jit_channel.state
+				{
+					let intercepted_htlcs = payment_queue.clear();
+					jit_channel.state = OutboundJITChannelState::PendingInitialPayment {
+						payment_queue: PaymentQueue::new(),
+					};
+					Ok(PeerStateUpdate::Changed(intercepted_htlcs))
+				} else {
+					Err(LSPS2ServiceError::InvalidState(
+						"Channel is not in the PendingChannelOpen state.".to_string(),
+					))
 				}
+			})
+			.await?
+			.ok_or_else(|| {
+				LSPS2ServiceError::InvalidState(format!(
+					"No counterparty state for: {}",
+					counterparty_node_id
+				))
 			})?;
 
-			let mut peer_state = inner_state_lock.lock().unwrap();
-
-			let intercept_scid = peer_state
-				.intercept_scid_by_user_channel_id
-				.get(&user_channel_id)
-				.copied()
-				.ok_or_else(|| APIError::APIMisuseError {
-					err: format!(
-						"Could not find a channel with user_channel_id {}",
-						user_channel_id
-					),
-				})?;
-
-			let jit_channel = peer_state
-				.outbound_channels_by_intercept_scid
-				.get_mut(&intercept_scid)
-				.ok_or_else(|| APIError::APIMisuseError {
-					err: format!(
-						"Failed to map intercept_scid {} for user_channel_id {} to a channel.",
-						intercept_scid, user_channel_id,
-					),
-				})?;
-
-			if let OutboundJITChannelState::PendingChannelOpen { payment_queue, .. } =
-				&mut jit_channel.state
-			{
-				let intercepted_htlcs = payment_queue.clear();
-				for htlc in intercepted_htlcs {
-					// A missing intercept has already been released; still reset this LSPS2 state.
-					let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
-				}
-
-				jit_channel.state = OutboundJITChannelState::PendingInitialPayment {
-					payment_queue: PaymentQueue::new(),
-				};
-			} else {
-				return Err(APIError::APIMisuseError {
-					err: "Channel is not in the PendingChannelOpen state.".to_string(),
-				});
-			}
-
-			peer_state.needs_persist |= true;
+		for htlc in intercepted_htlcs {
+			// A missing intercept has already been released; still reset this LSPS2 state.
+			let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
 		}
-		self.persist_peer_state(*counterparty_node_id).await.map_err(|e| {
-			APIError::APIMisuseError {
-				err: format!("Failed to persist peer state for {}: {}", counterparty_node_id, e),
-			}
-		})?;
 
 		Ok(())
 	}
@@ -1761,79 +1795,49 @@ where
 	/// [`Event::ChannelReady`]: lightning::events::Event::ChannelReady
 	pub async fn channel_ready(
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-	) -> Result<(), APIError> {
-		let mut should_persist = false;
-		let mut forward_result = Ok(());
-		{
-			let mut peer_by_channel_id = self.peer_by_channel_id.write().unwrap();
-			peer_by_channel_id.insert(*channel_id, *counterparty_node_id);
-		}
-		match self.per_peer_state.read().unwrap().get(counterparty_node_id) {
-			Some(inner_state_lock) => {
-				let mut peer_state = inner_state_lock.lock().unwrap();
-				if let Some(intercept_scid) =
+	) -> Result<(), LSPS2ServiceError> {
+		let outcome = self
+			.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+				let Some(intercept_scid) =
 					peer_state.intercept_scid_by_user_channel_id.get(&user_channel_id).copied()
-				{
-					should_persist |= true;
-					peer_state.intercept_scid_by_channel_id.insert(*channel_id, intercept_scid);
-					if let Some(jit_channel) =
-						peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
-					{
-						match jit_channel.channel_ready(*channel_id) {
-							Ok(Some(forward_payment)) => {
-								forward_result = self.forward_fee_payment(
-									counterparty_node_id,
-									jit_channel,
-									forward_payment,
-								);
-							},
-							Ok(None) => {},
-							Err(e) => {
-								return Err(APIError::APIMisuseError {
-									err: format!(
-										"Failed to transition to channel ready: {}",
-										e.err
-									),
-								})
-							},
-						}
-					} else {
-						return Err(APIError::APIMisuseError {
-							err: format!(
-								"Could not find a channel with user_channel_id {}",
-								user_channel_id
-							),
-						});
-					}
-				} else {
-					return Err(APIError::APIMisuseError {
-						err: format!(
-							"Could not find a channel with that user_channel_id {}",
-							user_channel_id
-						),
-					});
+				else {
+					return Ok(PeerStateUpdate::Unchanged(None));
+				};
+				let Some(jit_channel) =
+					peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
+				else {
+					return Ok(PeerStateUpdate::Unchanged(None));
+				};
+				if matches!(
+					jit_channel.state,
+					OutboundJITChannelState::PendingPaymentForward { channel_id: c, .. }
+						| OutboundJITChannelState::PendingPayment { channel_id: c, .. }
+						| OutboundJITChannelState::PaymentForwarded { channel_id: c }
+						if c == *channel_id
+				) {
+					return Ok(PeerStateUpdate::Unchanged(None));
 				}
-				peer_state.needs_persist |= should_persist;
-			},
-			None => {
-				return Err(APIError::APIMisuseError {
-					err: format!("No counterparty state for: {}", counterparty_node_id),
-				});
-			},
+				peer_state.intercept_scid_by_channel_id.insert(*channel_id, intercept_scid);
+				let action = jit_channel.channel_ready(*channel_id).map_err(|e| {
+					LSPS2ServiceError::InvalidState(format!(
+						"Failed to transition to channel ready: {}",
+						e.err
+					))
+				})?;
+				Ok(PeerStateUpdate::Changed(Some((intercept_scid, action))))
+			})
+			.await?
+			.flatten();
+
+		if let Some((intercept_scid, forward_payment)) = outcome {
+			self.peer_by_channel_id.write().unwrap().insert(*channel_id, *counterparty_node_id);
+			if let Some(forward_payment) = forward_payment {
+				self.forward_fee_payment(counterparty_node_id, intercept_scid, forward_payment)
+					.await?;
+			}
 		}
 
-		if should_persist {
-			self.persist_peer_state(*counterparty_node_id).await.map_err(|e| {
-				APIError::APIMisuseError {
-					err: format!(
-						"Failed to persist peer state for {}: {}",
-						counterparty_node_id, e
-					),
-				}
-			})?;
-		}
-
-		forward_result
+		Ok(())
 	}
 
 	/// Forwards the given intercepted HTLCs over `channel_id`, in order. If one of them cannot be
@@ -1866,11 +1870,11 @@ where
 	/// Forwards a payment while skimming the opening fee from it. A payment that cannot be
 	/// forwarded will never resolve, so it is treated as having failed and the next payment that
 	/// is ready to pay the fee is forwarded in its place. Returns the first forwarding error.
-	fn forward_fee_payment(
-		&self, counterparty_node_id: &PublicKey, jit_channel: &mut OutboundJITChannel,
+	async fn forward_fee_payment(
+		&self, counterparty_node_id: &PublicKey, intercept_scid: u64,
 		forward_payment: ForwardPaymentAction,
-	) -> Result<(), APIError> {
-		let mut result = Ok(());
+	) -> Result<(), LSPS2ServiceError> {
+		let mut first_err: Option<LSPS2ServiceError> = None;
 		let mut next_payment = Some(forward_payment);
 		while let Some(ForwardPaymentAction(channel_id, FeePayment { opening_fee_msat, htlcs })) =
 			next_payment.take()
@@ -1880,16 +1884,79 @@ where
 			if let Err(e) =
 				self.forward_htlcs(counterparty_node_id, &channel_id, amounts_to_forward_msat)
 			{
-				if result.is_ok() {
-					result = Err(e);
+				if first_err.is_none() {
+					first_err = Some(api_err_to_invalid_state(e));
 				}
-				next_payment =
-					jit_channel.htlc_handling_failed().map_err(|e| APIError::APIMisuseError {
-						err: format!("Unable to fail unforwardable payment: {}", e.err),
-					})?;
+				next_payment = self
+					.persist_peer_state_update(*counterparty_node_id, |peer_state| {
+						let Some(jit_channel) =
+							peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
+						else {
+							return Ok(PeerStateUpdate::Unchanged(None));
+						};
+						let action = jit_channel.htlc_handling_failed().map_err(|e| {
+							LSPS2ServiceError::InvalidState(format!(
+								"Unable to fail unforwardable payment: {}",
+								e.err
+							))
+						})?;
+						Ok(PeerStateUpdate::Changed(action))
+					})
+					.await?
+					.flatten();
 			}
 		}
-		result
+		match first_err {
+			Some(e) => Err(e),
+			None => Ok(()),
+		}
+	}
+
+	async fn persist_peer_state_update<O>(
+		&self, counterparty_node_id: PublicKey,
+		mut mutate: impl FnMut(&mut PeerState) -> Result<PeerStateUpdate<O>, LSPS2ServiceError>,
+	) -> Result<Option<O>, LSPS2ServiceError> {
+		loop {
+			let (base_version, mut next_state, outcome, fut) = {
+				let outer_state_lock = self.per_peer_state.read().unwrap();
+				let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) else {
+					return Ok(None);
+				};
+				let peer_state = inner_state_lock.lock().unwrap();
+				let base_version = peer_state.version;
+				let mut next_state = peer_state.clone_persistable();
+				match mutate(&mut next_state)? {
+					PeerStateUpdate::Unchanged(val) => return Ok(Some(val)),
+					PeerStateUpdate::Changed(val) => {
+						let key = counterparty_node_id.to_string();
+						let encoded = next_state.encode();
+						let fut = self.kv_store.write(
+							LIQUIDITY_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+							LSPS2_SERVICE_PERSISTENCE_SECONDARY_NAMESPACE,
+							&key,
+							encoded,
+						);
+						(base_version, next_state, val, fut)
+					},
+				}
+			};
+
+			fut.await.map_err(LSPS2ServiceError::PersistenceFailed)?;
+
+			let outer_state_lock = self.per_peer_state.read().unwrap();
+			let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) else {
+				return Ok(Some(outcome));
+			};
+			let mut peer_state = inner_state_lock.lock().unwrap();
+			if peer_state.version == base_version {
+				next_state.pending_requests = core::mem::take(&mut peer_state.pending_requests);
+				next_state.version = base_version.wrapping_add(1);
+				next_state.needs_persist = false;
+				*peer_state = next_state;
+				return Ok(Some(outcome));
+			}
+			// Retry against the latest snapshot if a concurrent writer mutated this peer's state.
+		}
 	}
 
 	fn handle_get_info_request(
@@ -2365,6 +2432,7 @@ where
 
 		self.broadcast_funding_transaction_if_applies(jit_channel);
 		peer_state.needs_persist = true;
+		peer_state.version = peer_state.version.wrapping_add(1);
 		Ok(())
 	}
 
@@ -2415,6 +2483,7 @@ where
 
 		self.broadcast_funding_transaction_if_applies(jit_channel);
 		peer_state.needs_persist = true;
+		peer_state.version = peer_state.version.wrapping_add(1);
 		Ok(())
 	}
 
@@ -2618,7 +2687,7 @@ where
 	pub fn htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut = pin!(self.inner.htlc_intercepted(
 			intercept_scid,
 			intercept_id,
@@ -2645,7 +2714,7 @@ where
 	/// [`Event::HTLCHandlingFailed`]: lightning::events::Event::HTLCHandlingFailed
 	pub fn htlc_handling_failed(
 		&self, failure_type: HTLCHandlingFailureType, prev_htlcs: &[InboundHTLCLocator],
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut = pin!(self.inner.htlc_handling_failed(failure_type, prev_htlcs));
 
 		let mut waker = dummy_waker();
@@ -2666,7 +2735,7 @@ where
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub fn payment_forwarded(
 		&self, next_channel_id: ChannelId, prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: u64,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut =
 			pin!(self.inner.payment_forwarded(next_channel_id, prev_htlcs, skimmed_fee_msat));
 
@@ -2686,7 +2755,7 @@ where
 	/// Wraps [`LSPS2ServiceHandler::channel_closed`].
 	///
 	/// [`Event::ChannelClosed`]: lightning::events::Event::ChannelClosed
-	pub fn channel_closed(&self, channel_id: ChannelId) -> Result<(), APIError> {
+	pub fn channel_closed(&self, channel_id: ChannelId) -> Result<(), LSPS2ServiceError> {
 		let mut fut = pin!(self.inner.channel_closed(channel_id));
 
 		let mut waker = dummy_waker();
@@ -2726,7 +2795,7 @@ where
 	/// Wraps [`LSPS2ServiceHandler::channel_open_abandoned`].
 	pub fn channel_open_abandoned(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut =
 			pin!(self.inner.channel_open_abandoned(counterparty_node_id, user_channel_id));
 
@@ -2746,7 +2815,7 @@ where
 	/// Wraps [`LSPS2ServiceHandler::channel_open_failed`].
 	pub fn channel_open_failed(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut = pin!(self.inner.channel_open_failed(counterparty_node_id, user_channel_id));
 
 		let mut waker = dummy_waker();
@@ -2782,7 +2851,7 @@ where
 	/// [`Event::ChannelReady`]: lightning::events::Event::ChannelReady
 	pub fn channel_ready(
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-	) -> Result<(), APIError> {
+	) -> Result<(), LSPS2ServiceError> {
 		let mut fut =
 			pin!(self.inner.channel_ready(user_channel_id, channel_id, counterparty_node_id));
 

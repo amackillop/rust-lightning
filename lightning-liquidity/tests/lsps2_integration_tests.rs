@@ -25,7 +25,7 @@ use lightning_liquidity::lsps2::client::LSPS2ClientConfig;
 use lightning_liquidity::lsps2::event::LSPS2ClientEvent;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
 use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
-use lightning_liquidity::lsps2::service::LSPS2ServiceConfig;
+use lightning_liquidity::lsps2::service::{LSPS2ServiceConfig, LSPS2ServiceError};
 use lightning_liquidity::lsps2::utils::is_valid_opening_fee_params;
 use lightning_liquidity::utils::time::{DefaultTimeProvider, TimeProvider};
 use lightning_liquidity::{LiquidityClientConfig, LiquidityManagerSync, LiquidityServiceConfig};
@@ -41,7 +41,6 @@ use lightning::log_error;
 use lightning::routing::router::{PaymentParameters, RouteHint, RouteHintHop, RouteParameters};
 use lightning::sign::NodeSigner;
 use lightning::util::config::{HTLCInterceptionFlags, UserConfig};
-use lightning::util::errors::APIError;
 use lightning::util::logger::Logger;
 use lightning::util::test_utils::{TestBroadcaster, TestStore};
 
@@ -417,7 +416,7 @@ fn channel_open_failed() {
 	let result = service_handler.channel_open_failed(&client_node_id, user_channel_id);
 	assert!(result.is_err());
 	match result.unwrap_err() {
-		APIError::APIMisuseError { err } => {
+		LSPS2ServiceError::InvalidState(err) => {
 			assert!(err.contains("Channel is not in the PendingChannelOpen state."));
 		},
 		other => panic!("Unexpected error type: {:?}", other),
@@ -780,7 +779,7 @@ fn queued_htlcs_per_jit_channel_are_capped() {
 				*inbound_amount_msat,
 			);
 			match result {
-				Err(APIError::APIMisuseError { err }) => {
+				Err(LSPS2ServiceError::InvalidState(err)) => {
 					assert!(err.contains("limit"), "unexpected error: {}", err)
 				},
 				other => panic!("Expected the HTLC over the cap to be rejected, got {:?}", other),
@@ -1047,10 +1046,10 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 		expected_outbound_amount_msat - 1,
 	);
 	match result {
-		Err(APIError::APIMisuseError { err }) => {
+		Err(LSPS2ServiceError::InvalidState(err)) => {
 			assert!(err.contains("declares"), "unexpected error: {}", err)
 		},
-		other => panic!("Expected APIMisuseError, got {:?}", other),
+		other => panic!("Expected InvalidState, got {:?}", other),
 	}
 
 	// The HTLC was failed back to the payer ...
@@ -1519,10 +1518,10 @@ fn zero_outgoing_retry_is_failed_back_and_order_preserved() {
 		retry_amount_msat,
 	);
 	match result {
-		Err(APIError::APIMisuseError { err }) => {
+		Err(LSPS2ServiceError::InvalidState(err)) => {
 			assert!(err.contains("declares 0msat to forward"), "unexpected error: {}", err)
 		},
-		other => panic!("Expected APIMisuseError, got {:?}", other),
+		other => panic!("Expected InvalidState, got {:?}", other),
 	}
 
 	let events = service_node.inner.node.get_and_clear_pending_events();
@@ -2003,7 +2002,7 @@ fn channel_open_failed_nonexistent_channel() {
 
 	assert!(result.is_err());
 	match result.unwrap_err() {
-		APIError::APIMisuseError { err } => {
+		LSPS2ServiceError::InvalidState(err) => {
 			assert!(err.contains("No counterparty state for"));
 		},
 		other => panic!("Unexpected error type: {:?}", other),
@@ -2235,7 +2234,7 @@ fn channel_open_abandoned_nonexistent_channel() {
 		service_handler.channel_open_abandoned(&client_node_id, nonexistent_user_channel_id);
 	assert!(result.is_err());
 	match result.unwrap_err() {
-		APIError::APIMisuseError { err } => {
+		LSPS2ServiceError::InvalidState(err) => {
 			assert!(err.contains("No counterparty state for"));
 		},
 		other => panic!("Unexpected error type: {:?}", other),
@@ -4832,10 +4831,10 @@ fn client_trusts_lsp_broadcasts_despite_unforwardable_held_htlc() {
 
 	// Forwarding the held HTLC fails, which is reported back to us...
 	match service_handler.payment_forwarded(channel_id, prev_htlcs, skimmed_fee_msat) {
-		Err(APIError::APIMisuseError { err }) => {
+		Err(LSPS2ServiceError::InvalidState(err)) => {
 			assert!(err.contains("not found"), "unexpected error: {}", err)
 		},
-		other => panic!("Expected APIMisuseError, got {:?}", other),
+		other => panic!("Expected InvalidState, got {:?}", other),
 	}
 
 	// ... but the paid-for channel still gets funded.
@@ -4844,4 +4843,329 @@ fn client_trusts_lsp_broadcasts_despite_unforwardable_held_htlc() {
 	drop(broadcasted);
 
 	expect_payment_sent(&payer_node, preimage, Some(Some(total_fee_msat)), true, true);
+}
+
+struct ToggleFailStore {
+	inner: TestStore,
+	fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl ToggleFailStore {
+	fn new() -> Self {
+		Self {
+			inner: TestStore::new(false),
+			fail_writes: std::sync::atomic::AtomicBool::new(false),
+		}
+	}
+
+	fn set_fail_writes(&self, fail: bool) {
+		self.fail_writes.store(fail, std::sync::atomic::Ordering::SeqCst);
+	}
+}
+
+impl lightning::util::persist::KVStoreSync for ToggleFailStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> Result<Vec<u8>, lightning::io::Error> {
+		self.inner.read(primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> Result<(), lightning::io::Error> {
+		if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(lightning::io::Error::new(
+				lightning::io::ErrorKind::Other,
+				"injected write failure",
+			));
+		}
+		self.inner.write(primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> Result<(), lightning::io::Error> {
+		if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(lightning::io::Error::new(
+				lightning::io::ErrorKind::Other,
+				"injected remove failure",
+			));
+		}
+		self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> Result<Vec<String>, lightning::io::Error> {
+		self.inner.list(primary_namespace, secondary_namespace)
+	}
+}
+
+#[test]
+fn non_matching_events_return_ok() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, _) = setup_test_lsps2_nodes(nodes);
+	let LSPSNodes { service_node, client_node } = lsps_nodes;
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	let foreign_channel_id = ChannelId([99; 32]);
+	assert!(service_handler.channel_ready(12345, &foreign_channel_id, &client_node_id).is_ok());
+	assert!(service_handler.channel_closed(foreign_channel_id).is_ok());
+	assert!(service_handler.payment_forwarded(foreign_channel_id, &[], 500).is_ok());
+	assert!(service_handler
+		.htlc_handling_failed(
+			HTLCHandlingFailureType::Forward {
+				node_id: Some(client_node_id),
+				channel_id: foreign_channel_id,
+			},
+			&[],
+		)
+		.is_ok());
+	assert!(service_handler
+		.htlc_handling_failed(
+			HTLCHandlingFailureType::InvalidForward { requested_forward_scid: 77777 },
+			&[],
+		)
+		.is_ok());
+}
+
+#[test]
+fn persist_failure_rolls_back_and_succeeds_on_replay() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut service_user_config = test_default_channel_config();
+	service_user_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+	let mut client_user_config = test_default_channel_config();
+	client_user_config.channel_handshake_config.announce_for_forwarding = false;
+	client_user_config.channel_config.accept_underpaying_htlcs = true;
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(service_user_config), Some(client_user_config), None],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	// Open payer -> service channel.
+	create_announced_chan_between_nodes_with_value(&nodes, 2, 0, 1_000_000, 0);
+	let mut nodes_iter = nodes.into_iter();
+	let service_inner = nodes_iter.next().unwrap();
+	let client_inner = nodes_iter.next().unwrap();
+	let payer_node = nodes_iter.next().unwrap();
+
+	let (_, service_config, client_config) = build_lsps2_configs();
+	let service_store = Arc::new(ToggleFailStore::new());
+	let client_store = Arc::new(TestStore::new(false));
+	let time_provider: Arc<dyn TimeProvider + Send + Sync> = Arc::new(DefaultTimeProvider);
+
+	let service_lm = LiquidityManagerSync::new_with_custom_time_provider(
+		service_inner.keys_manager,
+		service_inner.keys_manager,
+		service_inner.node,
+		Arc::clone(&service_store),
+		service_inner.tx_broadcaster,
+		Some(service_config),
+		None,
+		Arc::clone(&time_provider),
+	)
+	.unwrap();
+	let client_lm = LiquidityManagerSync::new_with_custom_time_provider(
+		client_inner.keys_manager,
+		client_inner.keys_manager,
+		client_inner.node,
+		client_store,
+		client_inner.tx_broadcaster,
+		None,
+		Some(client_config),
+		time_provider,
+	)
+	.unwrap();
+
+	let service_node_id = service_inner.node.get_our_node_id();
+	let client_node_id = client_inner.node.get_our_node_id();
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let service_handler = service_lm.lsps2_service_handler().unwrap();
+	let client_handler = client_lm.lsps2_client_handler().unwrap();
+
+	// Complete LSPS2 buy request.
+	let payment_size_msat = 10_000_000;
+	let get_info_req_id = client_handler.request_opening_params(service_node_id, None);
+	let (_, msg) = client_lm.get_and_clear_pending_msg().remove(0);
+	service_lm.handle_custom_message(msg, client_node_id).unwrap();
+	let _ = service_lm.next_event().unwrap();
+	let raw_params = LSPS2RawOpeningFeeParams {
+		min_fee_msat: 100_000,
+		proportional: 10_000,
+		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+		min_lifetime: 144,
+		max_client_to_self_delay: 128,
+		min_payment_size_msat: 1_000_000,
+		max_payment_size_msat: 100_000_000,
+	};
+	service_handler
+		.opening_fee_params_generated(&client_node_id, get_info_req_id, vec![raw_params])
+		.unwrap();
+	let (_, msg) = service_lm.get_and_clear_pending_msg().remove(0);
+	client_lm.handle_custom_message(msg, service_node_id).unwrap();
+	let opening_fee_params = match client_lm.next_event().unwrap() {
+		LiquidityEvent::LSPS2Client(LSPS2ClientEvent::OpeningParametersReady {
+			opening_fee_params_menu,
+			..
+		}) => opening_fee_params_menu[0].clone(),
+		other => panic!("unexpected event: {:?}", other),
+	};
+	let buy_req_id =
+		client_handler.select_opening_params(service_node_id, Some(payment_size_msat), opening_fee_params).unwrap();
+	let (_, msg) = client_lm.get_and_clear_pending_msg().remove(0);
+	service_lm.handle_custom_message(msg, client_node_id).unwrap();
+	let _ = service_lm.next_event().unwrap();
+	let intercept_scid = service_inner.node.get_intercept_scid();
+	let user_channel_id = 42u128;
+	service_handler
+		.invoice_parameters_generated(&client_node_id, buy_req_id, intercept_scid, 144, false, user_channel_id)
+		.unwrap();
+	let (_, msg) = service_lm.get_and_clear_pending_msg().remove(0);
+	client_lm.handle_custom_message(msg, service_node_id).unwrap();
+	let _ = client_lm.next_event().unwrap();
+
+	// Payer sends HTLC to intercept SCID.
+	let (payment_hash, payment_secret, _) = client_inner
+		.node
+		.create_inbound_payment(None, 3600, Some(MIN_FINAL_CLTV_EXPIRY_DELTA + 2), None)
+		.unwrap();
+	let route_hint = RouteHint(vec![RouteHintHop {
+		src_node_id: service_node_id,
+		short_channel_id: intercept_scid,
+		fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+		cltv_expiry_delta: 144,
+		htlc_minimum_msat: None,
+		htlc_maximum_msat: None,
+	}]);
+	let payment_params =
+		PaymentParameters::from_node_id(client_node_id, (MIN_FINAL_CLTV_EXPIRY_DELTA + 2).into())
+		.with_route_hints(vec![route_hint])
+		.unwrap()
+		.with_bolt11_features(client_inner.node.bolt11_invoice_features())
+		.unwrap();
+	let route = get_route(
+		&payer_node,
+		&RouteParameters::from_payment_params_and_value(payment_params, payment_size_msat),
+	)
+	.unwrap();
+	payer_node
+		.node
+		.send_payment_with_route(
+			route,
+			payment_hash,
+			RecipientOnionFields::secret_only(payment_secret, payment_size_msat),
+			PaymentId(payment_hash.0),
+		)
+		.unwrap();
+	let payment_event = {
+		payer_node.chain_monitor.added_monitors.lock().unwrap().clear();
+		SendEvent::from_event(payer_node.node.get_and_clear_pending_msg_events().remove(0))
+	};
+	service_inner.node.handle_update_add_htlc(payer_node_id, &payment_event.msgs[0]);
+	do_commitment_signed_dance(&service_inner, &payer_node, &payment_event.commitment_msg, false, true);
+	service_inner.node.process_pending_htlc_forwards();
+	let (intercept_id, expected_outbound_msat, inbound_msat) =
+		match service_inner.node.get_and_clear_pending_events().remove(0) {
+			Event::HTLCIntercepted {
+				intercept_id,
+				expected_outbound_amount_msat,
+				inbound_amount_msat,
+				..
+			} => (intercept_id, expected_outbound_amount_msat, inbound_amount_msat),
+			other => panic!("expected HTLCIntercepted, got {:?}", other),
+		};
+
+	// 1. Failing KVStore on htlc_intercepted rolls back and emits no OpenChannel event.
+	service_store.set_fail_writes(true);
+	assert!(matches!(
+		service_handler.htlc_intercepted(
+			intercept_scid,
+			intercept_id,
+			expected_outbound_msat,
+			payment_hash,
+			inbound_msat,
+		),
+		Err(LSPS2ServiceError::PersistenceFailed(_))
+	));
+	assert!(service_lm.next_event().is_none());
+	assert!(service_handler.buys_awaiting_channel(&client_node_id).is_empty());
+
+	// Replay once KVStore recovers.
+	service_store.set_fail_writes(false);
+	service_handler
+		.htlc_intercepted(intercept_scid, intercept_id, expected_outbound_msat, payment_hash, inbound_msat)
+		.unwrap();
+	assert!(matches!(
+		service_lm.next_event(),
+		Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }))
+	));
+	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id).len(), 1);
+
+	// Open zero-conf channel to client.
+	let (_, channel_id) = open_zero_conf_channel(&service_inner, &client_inner, None);
+
+	// 2. Failing KVStore on channel_ready rolls back and leaves HTLC untouched.
+	service_store.set_fail_writes(true);
+	assert!(matches!(
+		service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id),
+		Err(LSPS2ServiceError::PersistenceFailed(_))
+	));
+	assert_eq!(service_handler.buys_awaiting_channel(&client_node_id).len(), 1);
+	assert!(service_inner.node.is_intercepted_htlc_pending(intercept_id));
+
+	// Replay once KVStore recovers.
+	service_store.set_fail_writes(false);
+	service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).unwrap();
+	assert!(service_handler.buys_awaiting_channel(&client_node_id).is_empty());
+	assert!(!service_inner.node.is_intercepted_htlc_pending(intercept_id));
+
+	// Replaying an already-applied channel_ready returns Ok(()).
+	assert!(service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id).is_ok());
+
+	// Forward & claim payment so we can test payment_forwarded and channel_closed rollback.
+	service_inner.node.process_pending_htlc_forwards();
+	check_added_monitors(&service_inner, 1);
+	let pay_event = SendEvent::from_node(&service_inner);
+	client_inner.node.handle_update_add_htlc(service_node_id, &pay_event.msgs[0]);
+	do_commitment_signed_dance(&client_inner, &service_inner, &pay_event.commitment_msg, false, true);
+	client_inner.node.process_pending_htlc_forwards();
+	let preimage = match client_inner.node.get_and_clear_pending_events().remove(0) {
+		Event::PaymentClaimable { purpose, .. } => purpose.preimage().unwrap(),
+		other => panic!("expected PaymentClaimable, got {:?}", other),
+	};
+	client_inner.node.claim_funds(preimage);
+	claim_and_assert_forwarded_only(&payer_node, &service_inner, &client_inner, preimage);
+	let (prev_htlcs, skimmed_fee_msat) =
+		match service_inner.node.get_and_clear_pending_events().remove(0) {
+			Event::PaymentForwarded { prev_htlcs, skimmed_fee_msat, .. } => {
+				(prev_htlcs, skimmed_fee_msat.unwrap())
+			},
+			other => panic!("expected PaymentForwarded, got {:?}", other),
+		};
+
+	// 3. Failing KVStore on payment_forwarded rolls back and succeeds on replay.
+	service_store.set_fail_writes(true);
+	assert!(matches!(
+		service_handler.payment_forwarded(channel_id, &prev_htlcs, skimmed_fee_msat),
+		Err(LSPS2ServiceError::PersistenceFailed(_))
+	));
+	service_store.set_fail_writes(false);
+	service_handler.payment_forwarded(channel_id, &prev_htlcs, skimmed_fee_msat).unwrap();
+
+	// 4. Failing KVStore on channel_closed rolls back and succeeds on replay.
+	service_store.set_fail_writes(true);
+	assert!(matches!(
+		service_handler.channel_closed(channel_id),
+		Err(LSPS2ServiceError::PersistenceFailed(_))
+	));
+	service_store.set_fail_writes(false);
+	service_handler.channel_closed(channel_id).unwrap();
+
+	expect_payment_sent(&payer_node, preimage, None, true, true);
 }
