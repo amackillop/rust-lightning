@@ -18380,3 +18380,215 @@ fn test_splice_request_pending_tracks_negotiated_candidate() {
 	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
 	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
 }
+
+#[test]
+fn test_cancel_funding_contributed_for_queued_and_untagged() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 4, added_value);
+
+	// Untagged contribution cannot be canceled by id.
+	let template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
+	let wallet = WalletSync::new(Arc::clone(&nodes[0].wallet_source), nodes[0].logger);
+	let untagged = template.splice_in_sync(added_value, feerate, FeeRate::MAX, &wallet).unwrap();
+	assert_eq!(untagged.user_splice_id(), None);
+	nodes[0].node.funding_contributed(&channel_id, &node_id_1, untagged.clone(), None).unwrap();
+	let _stfu = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+
+	assert!(nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, 1).is_err());
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	nodes[0].node.cancel_funding_contributed(&channel_id, &node_id_1).unwrap();
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		untagged,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	let msgs = nodes[0].node.get_and_clear_pending_msg_events();
+	assert!(matches!(
+		msgs[..],
+		[MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::DisconnectPeerWithWarning { .. },
+			..
+		}]
+	));
+	nodes[0].node.peer_disconnected(node_id_1);
+	nodes[1].node.peer_disconnected(node_id_0);
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+
+	// Tagged queued contribution ignores wrong id and cancels on matching id.
+	let tagged = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let id = tagged.user_splice_id().expect("helper tags contribution");
+	let _stfu = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+
+	assert!(nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, id + 1).is_err());
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, id));
+	nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, id).unwrap();
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		tagged,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	let msgs = nodes[0].node.get_and_clear_pending_msg_events();
+	assert!(matches!(
+		msgs[..],
+		[MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::DisconnectPeerWithWarning { .. },
+			..
+		}]
+	));
+}
+
+#[test]
+fn test_cancel_funding_contributed_for_constructing_and_signed() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 4, added_value);
+
+	// Constructing (`AwaitingAck`): wrong id refused, matching id aborts round.
+	let contrib_1 = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let id_1 = contrib_1.user_splice_id().unwrap();
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let _splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+
+	assert!(
+		nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, id_1 + 1).is_err()
+	);
+	nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, id_1).unwrap();
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		contrib_1,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	let tx_abort_0 = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	nodes[1].node.handle_tx_abort(node_id_0, &tx_abort_0);
+	let tx_abort_1 = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
+	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort_1);
+
+	// Stage 3b (signed `AwaitingSignatures`, before counterparty `tx_signatures`): refused.
+	let contrib_2 = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let id_2 = contrib_2.user_splice_id().unwrap();
+	let new_funding_script = complete_splice_handshake(&nodes[0], &nodes[1]);
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		contrib_2,
+		new_funding_script,
+	);
+	let unsigned_tx = match get_event!(&nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	let commit_sig_1 = get_htlc_update_msgs(&nodes[1], &node_id_0).commitment_signed;
+	let signed_tx = nodes[0].wallet_source.sign_tx(unsigned_tx).unwrap();
+	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, signed_tx).unwrap();
+	let commit_sig_0 = get_htlc_update_msgs(&nodes[0], &node_id_1).commitment_signed;
+	nodes[0].node.handle_commitment_signed(node_id_1, &commit_sig_1[0]);
+	check_added_monitors(&nodes[0], 1);
+
+	// Holder witnesses are already stored: cancel by matching id must be refused.
+	assert!(nodes[0].node.cancel_funding_contributed_for(&channel_id, &node_id_1, id_2).is_err());
+
+	// Counterparty completes the signature exchange cleanly.
+	nodes[1].node.handle_commitment_signed(node_id_0, &commit_sig_0[0]);
+	check_added_monitors(&nodes[1], 1);
+	let tx_sigs_1 = get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	nodes[0].node.handle_tx_signatures(node_id_1, &tx_sigs_1);
+	let tx_sigs_0 = get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
+	nodes[1].node.handle_tx_signatures(node_id_0, &tx_sigs_0);
+	expect_splice_negotiated_event(&nodes[0], &node_id_1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	nodes[0].tx_broadcaster.txn_broadcast();
+	nodes[1].tx_broadcaster.txn_broadcast();
+}
+
+#[test]
+fn test_cancel_funding_contributed_for_unsigned_round_while_disconnected() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let lsp = &nodes[0];
+	let client = &nodes[1];
+	let node_id_lsp = lsp.node.get_our_node_id();
+	let node_id_client = client.node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let contribution = do_initiate_splice_in(lsp, client, channel_id, added_value);
+	let splice_id = contribution.user_splice_id().unwrap();
+	let new_funding_script = complete_splice_handshake(lsp, client);
+	complete_interactive_funding_negotiation(
+		lsp,
+		client,
+		channel_id,
+		contribution.clone(),
+		new_funding_script,
+	);
+	let _signing_event = get_event!(lsp, Event::FundingTransactionReadyForSigning);
+	let _client_commit_sig = get_htlc_update_msgs(client, &node_id_lsp);
+
+	lsp.node.peer_disconnected(node_id_client);
+	client.node.peer_disconnected(node_id_lsp);
+	assert!(lsp.node.get_and_clear_pending_events().is_empty());
+
+	// Wrong id is refused while disconnected; matching id cancels Stage 3a cleanly.
+	assert!(
+		lsp.node.cancel_funding_contributed_for(&channel_id, &node_id_client, splice_id + 1).is_err()
+	);
+	lsp.node.cancel_funding_contributed_for(&channel_id, &node_id_client, splice_id).unwrap();
+	expect_splice_failed_events(
+		lsp,
+		&channel_id,
+		contribution,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	assert!(lsp.node.get_and_clear_pending_msg_events().is_empty());
+
+	let mut reconnect_args = ReconnectArgs::new(lsp, client);
+	reconnect_args.send_channel_ready = (false, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_tx_abort = (false, true);
+	reconnect_nodes(reconnect_args);
+
+	assert!(lsp.node.get_and_clear_pending_events().is_empty());
+	assert!(client.node.get_and_clear_pending_events().is_empty());
+	assert_eq!(lsp.node.list_channels().len(), 1);
+	assert_eq!(client.node.list_channels().len(), 1);
+	assert!(lsp.node.list_channels()[0].splice_details.is_none());
+	assert!(client.node.list_channels()[0].splice_details.is_none());
+}

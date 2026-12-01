@@ -13961,8 +13961,24 @@ where
 	/// to be handled like one from processing an interactive-tx message: it aborts the round if
 	/// one was canceled and reports each canceled contribution as failed.
 	pub fn cancel_funding_contributed(&mut self) -> Result<InteractiveTxMsgError, APIError> {
-		let has_queued_contribution =
-			matches!(self.quiescent_action, Some(QuiescentAction::Splice { .. }));
+		self.cancel_funding_contributed_inner(None)
+	}
+
+	/// Cancels any pending funding contribution of ours tagged with `user_splice_id`, leaving
+	/// untagged contributions and contributions with other ids untouched.
+	pub fn cancel_funding_contributed_for(
+		&mut self, user_splice_id: u128,
+	) -> Result<InteractiveTxMsgError, APIError> {
+		self.cancel_funding_contributed_inner(Some(user_splice_id))
+	}
+
+	fn cancel_funding_contributed_inner(
+		&mut self, filter_user_splice_id: Option<u128>,
+	) -> Result<InteractiveTxMsgError, APIError> {
+		let matches_filter = |contribution: &FundingContribution| {
+			filter_user_splice_id.map_or(true, |id| contribution.user_splice_id() == Some(id))
+		};
+		let cancel_queued = self.queued_funding_contribution().is_some_and(matches_filter);
 
 		let funding_negotiation = self
 			.pending_splice
@@ -13988,6 +14004,13 @@ where
 				.expect("We have a pending splice awaiting signatures")
 				.has_local_contribution(),
 		};
+		let negotiation_matches_filter = filter_user_splice_id.map_or(true, |id| {
+			self.pending_splice
+				.as_ref()
+				.and_then(|pending_splice| pending_splice.negotiation_contribution.as_ref())
+				.is_some_and(|c| c.user_splice_id() == Some(id))
+		});
+		let cancel_negotiation = made_contribution && negotiation_matches_filter;
 
 		// We typically don't reset the pending funding negotiation when we're in
 		// [`FundingNegotiation::AwaitingSignatures`] since we're able to resume it on
@@ -14004,22 +14027,34 @@ where
 					.expect("We have a pending splice awaiting signatures")
 					.has_holder_witnesses();
 
-		if !has_queued_contribution {
-			if funding_negotiation.is_none() {
-				return Err(APIError::APIMisuseError {
-					err: format!(
-						"Channel {} does not have a pending splice negotiation",
-						self.context.channel_id()
-					),
-				});
-			}
-			if !made_contribution {
-				return Err(APIError::APIMisuseError {
-					err: format!(
-						"Channel {} has a pending splice negotiation with no contribution made",
-						self.context.channel_id()
-					),
-				});
+		if !cancel_queued {
+			if let Some(id) = filter_user_splice_id {
+				if !cancel_negotiation {
+					return Err(APIError::APIMisuseError {
+						err: format!(
+							"Channel {} has no pending splice contribution matching user_splice_id {}",
+							self.context.channel_id(),
+							id,
+						),
+					});
+				}
+			} else {
+				if funding_negotiation.is_none() {
+					return Err(APIError::APIMisuseError {
+						err: format!(
+							"Channel {} does not have a pending splice negotiation",
+							self.context.channel_id()
+						),
+					});
+				}
+				if !made_contribution {
+					return Err(APIError::APIMisuseError {
+						err: format!(
+							"Channel {} has a pending splice negotiation with no contribution made",
+							self.context.channel_id()
+						),
+					});
+				}
 			}
 			if already_signed {
 				return Err(APIError::APIMisuseError {
@@ -14031,7 +14066,7 @@ where
 			}
 		}
 
-		let queued_funding_failed = if has_queued_contribution {
+		let queued_funding_failed = if cancel_queued {
 			let queued_funding_failed = self.abandon_quiescent_action();
 			debug_assert!(queued_funding_failed.is_some());
 			queued_funding_failed
@@ -14039,7 +14074,7 @@ where
 			None
 		};
 
-		if made_contribution && !already_signed {
+		if cancel_negotiation && !already_signed {
 			debug_assert!(self.context.channel_state.is_quiescent());
 			let (negotiation_funding_failed, splice_funding_negotiated) =
 				self.reset_pending_splice_state();
@@ -14054,9 +14089,9 @@ where
 			.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled));
 		}
 
-		// Only the queued contribution is canceled: either no round under negotiation includes a
-		// contribution of ours, or our signatures for it were already sent and it can no longer be
-		// aborted.
+		// Only the queued contribution is canceled: either no matching round under negotiation
+		// includes a contribution of ours, or our signatures for it were already sent and it can
+		// no longer be aborted.
 		debug_assert!(queued_funding_failed.is_some());
 		let str = "Manually canceled funding contribution";
 		let err = if self.context.channel_state.is_local_stfu_sent()
@@ -14067,8 +14102,8 @@ where
 			ChannelError::WarnAndDisconnect(str.into())
 		} else {
 			// No `tx_abort` is sent: a queued action has no round to abort, and any quiescence in
-			// effect belongs to a round that is left in place, either one we did not contribute to
-			// or one our signatures were already sent for.
+			// effect belongs to a round that is left in place, either one we did not contribute to,
+			// one with a different id, or one our signatures were already sent for.
 			ChannelError::Ignore(str.into())
 		};
 		Ok(InteractiveTxMsgError::new(err, queued_funding_failed)

@@ -5255,6 +5255,30 @@ impl<
 	pub fn cancel_funding_contributed(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
 	) -> Result<(), APIError> {
+		self.cancel_funding_contributed_inner(channel_id, counterparty_node_id, None)
+	}
+
+	/// Cancels any pending splice contribution of ours on `channel_id` tagged with
+	/// `user_splice_id`, leaving untagged contributions and contributions with other ids alone.
+	///
+	/// Behaves like [`Self::cancel_funding_contributed`] for the matching slot(s): drops a
+	/// matching queued contribution and aborts a matching round under negotiation unless our
+	/// funding signatures were already sent. Returns an error if no matching contribution can be
+	/// canceled.
+	pub fn cancel_funding_contributed_for(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, user_splice_id: u128,
+	) -> Result<(), APIError> {
+		self.cancel_funding_contributed_inner(
+			channel_id,
+			counterparty_node_id,
+			Some(user_splice_id),
+		)
+	}
+
+	fn cancel_funding_contributed_inner(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		filter_user_splice_id: Option<u128>,
+	) -> Result<(), APIError> {
 		let mut result = Ok(());
 		PersistenceNotifierGuard::manually_notify(self, || {
 			let per_peer_state = self.per_peer_state.read().unwrap();
@@ -5274,7 +5298,10 @@ impl<
 			match peer_state.channel_by_id.entry(*channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(channel) = chan_entry.get_mut().as_funded_mut() {
-						let err = match channel.cancel_funding_contributed() {
+						let err = match match filter_user_splice_id {
+							Some(id) => channel.cancel_funding_contributed_for(id),
+							None => channel.cancel_funding_contributed(),
+						} {
 							Ok(v) => v,
 							Err(e) => {
 								result = Err(e);
