@@ -3367,6 +3367,10 @@ pub fn expect_failed_rbf_events<'a, 'b, 'c>(
 			assert_eq!(*reason, expected_reason);
 			let contribution = contribution.as_ref().unwrap();
 			assert_eq!(contribution.contribution(), expected_contribution);
+			assert_eq!(
+				contribution.contribution().user_splice_id(),
+				expected_contribution.user_splice_id()
+			);
 			// The failure must release exactly what the contribution reserved for itself.
 			let reserved_inputs = contribution
 				.contribution()

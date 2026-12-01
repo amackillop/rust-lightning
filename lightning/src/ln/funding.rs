@@ -751,12 +751,17 @@ pub struct FundingContribution {
 	/// any, and so are excluded from the funding reported as discarded when this contribution
 	/// fails.
 	pending_components: Option<PendingFundingComponents>,
+
+	/// The caller's id for the splice request this contribution belongs to, if it set one. See
+	/// [`Self::with_user_splice_id`].
+	user_splice_id: Option<u128>,
 }
 
 // `pending_components` describes which reservations the contribution owns rather than the
 // contribution's contents, and is rewritten when a template seeds a new build from a prior
-// contribution, so it is excluded from equality and hashing: a contribution obtained from an event
-// or inspected in channel state compares equal to the one that was submitted.
+// contribution, and `user_splice_id` names the request rather than its contents, so both are
+// excluded from equality and hashing: a contribution obtained from an event or inspected in
+// channel state compares equal to the one that was submitted, tagged or not.
 impl PartialEq for FundingContribution {
 	fn eq(&self, other: &Self) -> bool {
 		let Self {
@@ -769,6 +774,7 @@ impl PartialEq for FundingContribution {
 			is_splice,
 			input_mode,
 			pending_components: _,
+			user_splice_id: _,
 		} = self;
 		*estimated_fee == other.estimated_fee
 			&& *inputs == other.inputs
@@ -795,6 +801,7 @@ impl core::hash::Hash for FundingContribution {
 			is_splice,
 			input_mode,
 			pending_components: _,
+			user_splice_id: _,
 		} = self;
 		estimated_fee.hash(state);
 		inputs.hash(state);
@@ -817,6 +824,7 @@ impl_writeable_tlv_based!(FundingContribution, {
 	(13, is_splice, required),
 	(15, input_mode, option),
 	(17, pending_components, option),
+	(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 });
 
 /// Removes from `inputs` and `outputs` any that overlap with `existing_inputs`/`existing_outputs`.
@@ -843,6 +851,29 @@ fn filter_unique_contributions<'a, O: Borrow<TxOut>>(
 impl FundingContribution {
 	pub(super) fn is_splice(&self) -> bool {
 		self.is_splice
+	}
+
+	/// Tags this contribution with an id for the splice request it belongs to.
+	///
+	/// LDK does not interpret the id or check it for uniqueness. The id stays on the contribution
+	/// through every adjustment LDK makes to it, so wherever LDK hands the contribution back, as in
+	/// [`FailedSpliceContribution::contribution`] or [`SpliceCandidateDetails`], a caller with
+	/// several requests in flight can tell which one is meant. A contribution built from a
+	/// [`FundingTemplate`] with its prior contribution inherits the prior's id; one built without
+	/// it carries none until set here.
+	///
+	/// The id is not part of the contribution's equality or hash.
+	///
+	/// [`FailedSpliceContribution::contribution`]: crate::events::FailedSpliceContribution::contribution
+	/// [`SpliceCandidateDetails`]: crate::ln::channel_state::SpliceCandidateDetails
+	pub fn with_user_splice_id(mut self, user_splice_id: u128) -> Self {
+		self.user_splice_id = Some(user_splice_id);
+		self
+	}
+
+	/// The id set by [`Self::with_user_splice_id`], if any.
+	pub fn user_splice_id(&self) -> Option<u128> {
+		self.user_splice_id
 	}
 
 	/// Records which of this contribution's inputs and outputs are committed to another splice
@@ -1548,6 +1579,7 @@ impl<State> FundingBuilderInner<State> {
 				// Without a prior contribution to inherit from, nothing here is committed to
 				// another splice attempt.
 				pending_components: None,
+				user_splice_id: None,
 			};
 			let net_value = contribution.net_value();
 			if net_value.is_negative() {
@@ -2023,6 +2055,10 @@ impl<W: CoinSelectionSource + MaybeSend> AsyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			user_splice_id: inner
+				.prior_contribution
+				.as_ref()
+				.and_then(FundingContribution::user_splice_id),
 		});
 	}
 }
@@ -2135,6 +2171,10 @@ impl<W: CoinSelectionSourceSync> SyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			user_splice_id: inner
+				.prior_contribution
+				.as_ref()
+				.and_then(FundingContribution::user_splice_id),
 		});
 	}
 }
@@ -2383,6 +2423,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let delta = Amount::from_sat(change.value.to_sat() - dust_limit.to_sat() + 1);
@@ -2735,6 +2776,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let contribution = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2793,6 +2835,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let builder = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2845,6 +2888,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let contribution = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2874,6 +2918,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = FundingTemplate::new(None, None, Some(prior), Amount::ZERO)
@@ -2911,6 +2956,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let holder_balance = target_fee
@@ -2950,6 +2996,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let holder_balance = target_fee.checked_sub(net_value_without_fee).unwrap();
@@ -3134,6 +3181,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let net_value_before = contribution.net_value();
@@ -3173,6 +3221,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3215,6 +3264,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let net_value_before = contribution.net_value();
@@ -3252,6 +3302,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3279,6 +3330,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let contribution =
@@ -3310,6 +3362,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// Balance of 55,000 sats can't cover outputs (50,000) + target_fee at 50k sat/kwu.
@@ -3341,6 +3394,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// For splice-in with change that stays above dust, the surplus is absorbed by the change
@@ -3376,6 +3430,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let net_at_feerate = contribution
@@ -3414,6 +3469,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let net_before = contribution.net_value();
@@ -3449,6 +3505,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result =
@@ -3479,6 +3536,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3512,6 +3570,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3548,6 +3607,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3592,6 +3652,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3626,6 +3687,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3666,6 +3728,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3704,6 +3767,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// target == min feerate, so FeeRateTooLow check passes.
@@ -3733,6 +3797,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let result = contribution.for_acceptor_at_feerate(feerate, Amount::MAX_MONEY);
@@ -3759,6 +3824,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// Balance of 40,000 sats is less than outputs (50,000) + target_fee.
@@ -3787,6 +3853,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// Balance of 100,000 sats is more than outputs (50,000) + target_fee.
@@ -3819,6 +3886,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// Balance of 40,000 sats is less than outputs (50,000) + target_fee.
@@ -3850,6 +3918,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let acceptor = contribution
@@ -3889,6 +3958,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// max_feerate (2020) < min_rbf_feerate (2025).
@@ -3924,6 +3994,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template =
@@ -3956,6 +4027,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template =
@@ -3983,6 +4055,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template =
@@ -4014,6 +4087,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template =
@@ -4079,6 +4153,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template = FundingTemplate::new(
@@ -4123,6 +4198,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template = FundingTemplate::new(
@@ -4168,6 +4244,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 		let prior_value_added = prior.value_added();
 
@@ -4212,6 +4289,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 		let prior_value_added = prior.value_added();
 
@@ -4263,6 +4341,7 @@ mod tests {
 			is_splice: true,
 			input_mode: None,
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let template = FundingTemplate::new(
@@ -4312,6 +4391,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		let new_input = funding_input_sats(50_000);
@@ -4388,6 +4468,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		}
 	}
 
@@ -4518,6 +4599,83 @@ mod tests {
 	}
 
 	#[test]
+	fn user_splice_id_excluded_from_equality_and_preserved_by_serialization() {
+		// The id names the request, not the contribution's contents, and is persisted with it. An
+		// untagged contribution is written without it and reads back untagged.
+		let untagged = pending_round_contribution();
+		let tagged = untagged.clone().with_user_splice_id(42);
+		assert_eq!(tagged.user_splice_id(), Some(42));
+		assert_eq!(tagged, untagged);
+
+		let read = FundingContribution::read(&mut &tagged.encode()[..]).unwrap();
+		assert_eq!(read.user_splice_id(), Some(42));
+
+		let read = FundingContribution::read(&mut &untagged.encode()[..]).unwrap();
+		assert_eq!(read.user_splice_id(), None);
+	}
+
+	#[test]
+	fn user_splice_id_inherited_only_from_prior_contribution() {
+		// Reusing or amending the prior contribution continues its request, whether or not new
+		// inputs are selected; building without it starts a new, untagged one.
+		let prior = pending_round_contribution().with_user_splice_id(42);
+		let rbf_feerate = FeeRate::from_sat_per_kwu(2025);
+		let template = FundingTemplate::new(
+			Some(shared_input(100_000)),
+			Some(rbf_feerate),
+			Some(prior.clone()),
+			Amount::MAX_MONEY,
+		);
+		assert_eq!(template.prior_contribution().unwrap().user_splice_id(), Some(42));
+
+		let reused = template
+			.clone()
+			.rbf_prior_contribution_sync(None, FeeRate::MAX, UnreachableWallet)
+			.unwrap();
+		assert_eq!(reused.user_splice_id(), Some(42));
+
+		let amended = template
+			.clone()
+			.with_prior_contribution(rbf_feerate, FeeRate::MAX)
+			.add_output(funding_output_sats(2_000))
+			.build()
+			.unwrap();
+		assert_eq!(amended.user_splice_id(), Some(42));
+
+		let wallet = SingleUtxoWallet {
+			utxo: funding_input_sats(200_000),
+			change_output: Some(funding_output_sats(50_000)),
+		};
+		let reselected = template
+			.clone()
+			.with_prior_contribution(rbf_feerate, FeeRate::MAX)
+			.with_coin_selection_source_sync(&wallet)
+			.add_value(Amount::from_sat(100_000))
+			.unwrap()
+			.build()
+			.unwrap();
+		assert_eq!(reselected.inputs, vec![wallet.utxo.clone()]);
+		assert_eq!(reselected.user_splice_id(), Some(42));
+
+		let splice_out_only = template
+			.clone()
+			.without_prior_contribution(rbf_feerate, FeeRate::MAX)
+			.add_output(funding_output_sats(1_000))
+			.build()
+			.unwrap();
+		assert_eq!(splice_out_only.user_splice_id(), None);
+
+		let fresh = template
+			.without_prior_contribution(rbf_feerate, FeeRate::MAX)
+			.with_coin_selection_source_sync(&wallet)
+			.add_value(Amount::from_sat(10_000))
+			.unwrap()
+			.build()
+			.unwrap();
+		assert_eq!(fresh.user_splice_id(), None);
+	}
+
+	#[test]
 	fn to_unique_contributions_excludes_pending_components() {
 		let feerate = FeeRate::from_sat_per_kwu(2000);
 		let committed_input = funding_input_sats(30_000);
@@ -4550,6 +4708,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			user_splice_id: None,
 		};
 
 		// With nothing recorded as pending, everything is unique to the contribution.

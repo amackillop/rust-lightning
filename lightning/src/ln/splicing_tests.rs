@@ -47,6 +47,8 @@ use crate::util::wallet_utils::{
 
 use crate::sync::Arc;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::ecdsa::Signature;
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -235,6 +237,12 @@ pub fn negotiate_splice_tx<'a, 'b, 'c, 'd>(
 	);
 }
 
+/// A distinct id for each contribution a helper builds from scratch.
+fn next_user_splice_id() -> u128 {
+	static NEXT_USER_SPLICE_ID: AtomicU64 = AtomicU64::new(1);
+	NEXT_USER_SPLICE_ID.fetch_add(1, Ordering::Relaxed).into()
+}
+
 pub fn initiate_splice_in<'a, 'b, 'c, 'd>(
 	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
 	value_added: Amount,
@@ -251,8 +259,10 @@ pub fn do_initiate_splice_in<'a, 'b, 'c, 'd>(
 	let funding_template = initiator.node.splice_channel(&channel_id, &node_id_acceptor).unwrap();
 	let feerate = funding_template.min_rbf_feerate().unwrap_or(floor_feerate);
 	let wallet = WalletSync::new(Arc::clone(&initiator.wallet_source), initiator.logger);
-	let funding_contribution =
-		funding_template.splice_in_sync(value_added, feerate, FeeRate::MAX, &wallet).unwrap();
+	let funding_contribution = funding_template
+		.splice_in_sync(value_added, feerate, FeeRate::MAX, &wallet)
+		.unwrap()
+		.with_user_splice_id(next_user_splice_id());
 	initiator
 		.node
 		.funding_contributed(&channel_id, &node_id_acceptor, funding_contribution.clone(), None)
@@ -298,8 +308,10 @@ pub fn do_initiate_splice_in_at_feerate<'a, 'b, 'c, 'd>(
 	let node_id_acceptor = acceptor.node.get_our_node_id();
 	let funding_template = initiator.node.splice_channel(&channel_id, &node_id_acceptor).unwrap();
 	let wallet = WalletSync::new(Arc::clone(&initiator.wallet_source), initiator.logger);
-	let funding_contribution =
-		funding_template.splice_in_sync(value_added, feerate, FeeRate::MAX, &wallet).unwrap();
+	let funding_contribution = funding_template
+		.splice_in_sync(value_added, feerate, FeeRate::MAX, &wallet)
+		.unwrap()
+		.with_user_splice_id(next_user_splice_id());
 	initiator
 		.node
 		.funding_contributed(&channel_id, &node_id_acceptor, funding_contribution.clone(), None)
@@ -336,7 +348,9 @@ pub fn build_splice_out_contribution<'a, 'b, 'c, 'd>(
 	let floor_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
 	let funding_template = initiator.node.splice_channel(&channel_id, &node_id_acceptor).unwrap();
 	let feerate = funding_template.min_rbf_feerate().unwrap_or(floor_feerate);
-	funding_template.splice_out(outputs, feerate, FeeRate::MAX)
+	funding_template
+		.splice_out(outputs, feerate, FeeRate::MAX)
+		.map(|contribution| contribution.with_user_splice_id(next_user_splice_id()))
 }
 
 pub fn initiate_splice_in_and_out<'a, 'b, 'c, 'd>(
@@ -362,7 +376,8 @@ pub fn do_initiate_splice_in_and_out<'a, 'b, 'c, 'd>(
 		.unwrap()
 		.add_outputs(outputs)
 		.build()
-		.unwrap();
+		.unwrap()
+		.with_user_splice_id(next_user_splice_id());
 	initiator
 		.node
 		.funding_contributed(&channel_id, &node_id_acceptor, funding_contribution.clone(), None)
@@ -1427,6 +1442,72 @@ fn test_queued_splice_contribution_fails_on_reload() {
 	mine_transaction(&nodes[0], &splice_tx);
 	mine_transaction(&nodes[1], &splice_tx);
 	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+}
+
+#[test]
+fn test_queued_splice_contribution_survives_disconnect() {
+	// A contribution still waiting on quiescence when the peer disconnects stays queued without any
+	// event, keeping its id, and starts the splice once the peer reconnects.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let contribution = initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	let _ = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+
+	nodes[0].node.peer_disconnected(node_id_1);
+	nodes[1].node.peer_disconnected(node_id_0);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	let queued_id = || {
+		let details = nodes[0].node.list_channels()[0].splice_details.clone().unwrap();
+		assert_eq!(details.candidates.len(), 1);
+		details.candidates[0].contribution.as_ref().unwrap().user_splice_id()
+	};
+	assert!(contribution.user_splice_id().is_some());
+	assert_eq!(queued_id(), contribution.user_splice_id());
+
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_stfu = (false, true);
+	reconnect_nodes(reconnect_args);
+
+	let stfu_ack = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_ack);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+	assert_eq!(queued_id(), contribution.user_splice_id());
+
+	let new_funding_script = chan_utils::make_funding_redeemscript(
+		&splice_init.funding_pubkey,
+		&splice_ack.funding_pubkey,
+	)
+	.to_p2wsh();
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		contribution,
+		new_funding_script,
+	);
+	let (_, splice_locked) =
+		sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]));
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(&nodes[0], &node_id_1);
 }
 
 #[test]
@@ -11945,12 +12026,15 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 	provide_utxo_reserves(&nodes, 2, Amount::from_sat(100_000));
 
 	// Step 1: Both nodes initiate a splice at floor feerate.
+	let (id_0, id_1) = (next_user_splice_id(), next_user_splice_id());
 	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
 
 	let funding_template_0 = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
 	let wallet_0 = WalletSync::new(Arc::clone(&nodes[0].wallet_source), nodes[0].logger);
-	let node_0_funding_contribution =
-		funding_template_0.splice_in_sync(added_value, feerate, FeeRate::MAX, &wallet_0).unwrap();
+	let node_0_funding_contribution = funding_template_0
+		.splice_in_sync(added_value, feerate, FeeRate::MAX, &wallet_0)
+		.unwrap()
+		.with_user_splice_id(id_0);
 	nodes[0]
 		.node
 		.funding_contributed(&channel_id, &node_id_1, node_0_funding_contribution.clone(), None)
@@ -11958,8 +12042,10 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 
 	let funding_template_1 = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
 	let wallet_1 = WalletSync::new(Arc::clone(&nodes[1].wallet_source), nodes[1].logger);
-	let node_1_funding_contribution =
-		funding_template_1.splice_in_sync(added_value, feerate, FeeRate::MAX, &wallet_1).unwrap();
+	let node_1_funding_contribution = funding_template_1
+		.splice_in_sync(added_value, feerate, FeeRate::MAX, &wallet_1)
+		.unwrap()
+		.with_user_splice_id(id_1);
 	nodes[1]
 		.node
 		.funding_contributed(&channel_id, &node_id_0, node_1_funding_contribution.clone(), None)
@@ -11977,6 +12063,20 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
 	let splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
 	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+
+	// Node 1's queued contribution, folded into node 0's splice, keeps its id.
+	let candidate_ids = |node: &Node<'_, '_, '_>| {
+		node.node.list_channels()[0]
+			.splice_details
+			.as_ref()
+			.unwrap()
+			.candidates
+			.iter()
+			.map(|candidate| candidate.contribution.as_ref().unwrap().user_splice_id())
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(candidate_ids(&nodes[0]), vec![Some(id_0)]);
+	assert_eq!(candidate_ids(&nodes[1]), vec![Some(id_1)]);
 
 	let new_funding_script = chan_utils::make_funding_redeemscript(
 		&splice_init.funding_pubkey,
@@ -12013,6 +12113,11 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 	let tx_ack_rbf = complete_rbf_handshake(&nodes[0], &nodes[1]);
 	assert!(tx_ack_rbf.funding_output_contribution.is_some());
 
+	// Node 0's RBF continues its request; node 1's prior contribution is carried into node 0's
+	// round with its id.
+	assert_eq!(candidate_ids(&nodes[0]), vec![Some(id_0), Some(id_0)]);
+	assert_eq!(candidate_ids(&nodes[1]), vec![Some(id_1), Some(id_1)]);
+
 	// Step 4: Abort the RBF. Node 0 sends tx_abort; node 1's prior contribution is restored
 	// to the original feerate (the RBF round's adjusted entry is popped from contributions).
 	// Drain node 0's pending TxAddInput from the interactive tx negotiation start.
@@ -12047,10 +12152,12 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 		"Prior contribution should have the original feerate, not the RBF-adjusted one",
 	);
 
+	assert_eq!(funding_template.prior_contribution().unwrap().user_splice_id(), Some(id_1));
+
 	let wallet = WalletSync::new(Arc::clone(&nodes[1].wallet_source), nodes[1].logger);
 	let rbf_contribution =
 		funding_template.rbf_prior_contribution_sync(None, FeeRate::MAX, &wallet);
-	assert!(rbf_contribution.is_ok());
+	assert_eq!(rbf_contribution.unwrap().user_splice_id(), Some(id_1));
 }
 
 #[cfg(test)]
@@ -15374,6 +15481,9 @@ fn test_channel_details_pending_splice() {
 			.splice_details
 			.clone()
 	};
+	let splice_id = |candidate: &SpliceCandidateDetails| {
+		candidate.contribution.as_ref().and_then(FundingContribution::user_splice_id)
+	};
 
 	// No splice is pending yet.
 	assert_eq!(splice_details(&nodes[0]), None);
@@ -15398,6 +15508,10 @@ fn test_channel_details_pending_splice() {
 		}),
 	);
 	assert_eq!(splice_details(&nodes[1]), None);
+	// Each stage names the request.
+	let id = contribution.user_splice_id();
+	assert!(id.is_some());
+	assert_eq!(splice_id(&splice_details(&nodes[0]).unwrap().candidates[0]), id);
 
 	let new_channel_value_sat =
 		(initial_channel_value_sat as i64 + contribution.net_value().to_sat()) as u64;
@@ -15419,6 +15533,7 @@ fn test_channel_details_pending_splice() {
 		},
 	);
 	assert_eq!(details.candidates[0].contribution, Some(contribution.clone()));
+	assert_eq!(splice_id(&details.candidates[0]), id);
 	assert_eq!(splice_details(&nodes[1]), None);
 
 	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
@@ -15482,6 +15597,7 @@ fn test_channel_details_pending_splice() {
 	assert_eq!(candidate_txid(&details_0.candidates[0]), candidate_txid(&details_1.candidates[0]));
 	assert_eq!(candidate_value(&details_0.candidates[0]), new_channel_value_sat);
 	assert_eq!(details_0.candidates[0].contribution, Some(contribution.clone()));
+	assert_eq!(splice_id(&details_0.candidates[0]), id);
 	assert_eq!(details_1.candidates[0].contribution, None);
 
 	let (splice_tx, splice_locked) =
@@ -15500,6 +15616,7 @@ fn test_channel_details_pending_splice() {
 	assert_eq!(candidate_txid(&details.candidates[0]), splice_tx.compute_txid());
 	assert_eq!(candidate_value(&details.candidates[0]), new_channel_value_sat);
 	assert_eq!(details.candidates[0].contribution, Some(contribution.clone()));
+	assert_eq!(splice_id(&details.candidates[0]), id);
 	assert_eq!(details.confirmed_candidate, None);
 	assert_eq!(details.received_splice_locked_txid, None);
 
@@ -15524,6 +15641,9 @@ fn test_channel_details_pending_splice() {
 	assert_eq!(candidate_txid(&details.candidates[0]), splice_tx.compute_txid());
 	assert_eq!(details.candidates[1].status, SpliceCandidateStatus::WaitingOnQuiescence);
 	assert_eq!(details.candidates[1].contribution, Some(rbf_contribution.clone()));
+	// Built from the template's prior contribution, the RBF continues the same request.
+	assert_eq!(rbf_contribution.user_splice_id(), id);
+	assert_eq!(splice_id(&details.candidates[1]), id);
 
 	// Reaching quiescence turns the queued RBF contribution into a negotiation. The initiator sends
 	// tx_init_rbf and awaits tx_ack_rbf, so the RBF round is reported as AwaitingAck alongside the
@@ -15544,6 +15664,7 @@ fn test_channel_details_pending_splice() {
 		},
 	);
 	assert_eq!(details.candidates[1].contribution, Some(rbf_contribution.clone()));
+	assert_eq!(splice_id(&details.candidates[1]), id);
 
 	let tx_init_rbf = get_event_msg!(nodes[0], MessageSendEvent::SendTxInitRbf, node_id_1);
 	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
@@ -15567,6 +15688,7 @@ fn test_channel_details_pending_splice() {
 		},
 	);
 	assert_eq!(details.candidates[1].contribution, Some(rbf_contribution.clone()));
+	assert_eq!(splice_id(&details.candidates[1]), id);
 
 	complete_interactive_funding_negotiation(
 		&nodes[0],
@@ -15627,6 +15749,7 @@ fn test_channel_details_pending_splice() {
 	assert_eq!(details.candidates[0].contribution, Some(contribution));
 	assert_eq!(candidate_txid(&details.candidates[1]), rbf_tx.compute_txid());
 	assert_eq!(details.candidates[1].contribution, Some(rbf_contribution));
+	assert!(details.candidates.iter().all(|candidate| splice_id(candidate) == id));
 
 	let details = splice_details(&nodes[1]).unwrap();
 	assert_eq!(details.candidates.len(), 2);

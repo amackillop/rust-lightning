@@ -1,0 +1,14 @@
+# API Updates
+
+ * `FundingContribution::with_user_splice_id` tags a splice contribution with a caller-chosen
+   `u128`, read back with `FundingContribution::user_splice_id`, so a caller with several splice
+   requests can tell which one a contribution listed in `SpliceDetails` or returned in
+   `Event::SpliceNegotiationFailed` belongs to. A contribution built from a `FundingTemplate` with
+   its prior contribution inherits the prior's id. The id is not part of the contribution's
+   equality or hash.
+
+# Backwards Compatibility
+
+ * The id is written as odd TLV 1000001 of `FundingContribution`, which this fork keeps clear of
+   the types upstream assigns in sequence. An earlier version skips it, and a contribution written
+   by one reads back with no id.
