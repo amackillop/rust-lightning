@@ -16,9 +16,10 @@ use bitcoin::Txid;
 
 use crate::chain::chaininterface::{FeeEstimator, LowerBoundedFeeEstimator};
 use crate::chain::transaction::OutPoint;
-use crate::ln::channel::Channel;
+use crate::ln::channel::{Channel, QueuedForwardHTLC};
 use crate::ln::funding::FundingContribution;
 use crate::ln::types::ChannelId;
+use crate::prelude::HashMap;
 use crate::sign::SignerProvider;
 use crate::types::features::{ChannelTypeFeatures, InitFeatures};
 use crate::types::payment::PaymentHash;
@@ -151,6 +152,17 @@ pub enum OutboundHTLCStateDetails {
 	/// returning revoke_and_ack. We are awaiting the appropriate revoke_and_ack's from the remote
 	/// for the removal from its commitment transaction.
 	AwaitingRemoteRevokeToRemoveFailure,
+	/// The HTLC is queued to be forwarded over this channel, e.g., by
+	/// [`ChannelManager::forward_intercepted_htlc`], and will be added to it once
+	/// [`ChannelManager::process_pending_htlc_forwards`] next runs. It may instead be failed back,
+	/// or forwarded over another channel with the same counterparty.
+	///
+	/// While forwards are being processed, an HTLC taken from the queue but not yet added to the
+	/// channel is not listed, and one added meanwhile may be listed both in this state and as added.
+	///
+	/// [`ChannelManager::forward_intercepted_htlc`]: crate::ln::channelmanager::ChannelManager::forward_intercepted_htlc
+	/// [`ChannelManager::process_pending_htlc_forwards`]: crate::ln::channelmanager::ChannelManager::process_pending_htlc_forwards
+	AwaitingForward,
 }
 
 impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCStateDetails,
@@ -158,6 +170,7 @@ impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCStateDetails,
 	(2, Committed) => {},
 	(4, AwaitingRemoteRevokeToRemoveSuccess) => {},
 	(6, AwaitingRemoteRevokeToRemoveFailure) => {},
+	(7, AwaitingForward) => {},
 );
 
 /// Exposes details around pending outbound HTLCs.
@@ -168,7 +181,8 @@ pub struct OutboundHTLCDetails {
 	/// They are unique per channel and inbound/outbound direction, unless an HTLC was only announced
 	/// and not part of any commitment transaction.
 	///
-	/// Not present when we are awaiting a remote revocation and the HTLC is not added yet.
+	/// Not present when we are awaiting a remote revocation and the HTLC is not added yet, or when
+	/// it is [`OutboundHTLCStateDetails::AwaitingForward`].
 	pub htlc_id: Option<u64>,
 	/// The amount in msat.
 	pub amount_msat: u64,
@@ -547,6 +561,7 @@ impl ChannelDetails {
 	pub(super) fn from_channel<SP: SignerProvider, F: FeeEstimator>(
 		channel: &Channel<SP>, best_block_height: u32, latest_features: InitFeatures,
 		fee_estimator: &LowerBoundedFeeEstimator<F>,
+		queued_forwards: &HashMap<ChannelId, Vec<QueuedForwardHTLC>>,
 	) -> Self {
 		let context = channel.context();
 		let funding = channel.funding();
@@ -623,7 +638,10 @@ impl ChannelDetails {
 			config: Some(context.config()),
 			channel_shutdown_state: Some(channel.shutdown_state()),
 			pending_inbound_htlcs: context.get_pending_inbound_htlc_details(funding),
-			pending_outbound_htlcs: context.get_pending_outbound_htlc_details(funding),
+			pending_outbound_htlcs: context.get_pending_outbound_htlc_details(
+				funding,
+				queued_forwards.get(&context.channel_id()).map_or(&[], Vec::as_slice),
+			),
 			current_dust_exposure_msat: Some(balance.dust_exposure_msat),
 			splice_details: channel
 				.as_funded()
@@ -1006,15 +1024,26 @@ mod tests {
 				state: Some(InboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
 				is_dust: true,
 			}],
-			pending_outbound_htlcs: vec![OutboundHTLCDetails {
-				htlc_id: Some(81),
-				amount_msat: 5000,
-				cltv_expiry: 129,
-				payment_hash: PaymentHash([4; 32]),
-				state: Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
-				skimmed_fee_msat: Some(42),
-				is_dust: false,
-			}],
+			pending_outbound_htlcs: vec![
+				OutboundHTLCDetails {
+					htlc_id: Some(81),
+					amount_msat: 5000,
+					cltv_expiry: 129,
+					payment_hash: PaymentHash([4; 32]),
+					state: Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
+					skimmed_fee_msat: Some(42),
+					is_dust: false,
+				},
+				OutboundHTLCDetails {
+					htlc_id: None,
+					amount_msat: 6000,
+					cltv_expiry: 130,
+					payment_hash: PaymentHash([5; 32]),
+					state: Some(OutboundHTLCStateDetails::AwaitingForward),
+					skimmed_fee_msat: None,
+					is_dust: false,
+				},
+			],
 			current_dust_exposure_msat: Some(150_000),
 			splice_details: Some(SpliceDetails {
 				// A reachable arrangement: a negotiated candidate we have confirmed and sent

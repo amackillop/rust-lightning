@@ -1,0 +1,14 @@
+# API Updates
+
+ * `ChannelDetails::pending_outbound_htlcs` now also lists the HTLCs queued to be forwarded over
+   the channel, e.g. by `ChannelManager::forward_intercepted_htlc`, which LDK adds to the channel
+   once `ChannelManager::process_pending_htlc_forwards` next runs. They carry the new
+   `OutboundHTLCStateDetails::AwaitingForward` state and no `htlc_id`, so a caller sizing what a
+   channel can still carry sees a forward it just queued. While forwards are being processed, an
+   HTLC taken from the queue but not yet added is still missed, and one added meanwhile may be
+   listed twice.
+
+# Backwards Compatibility
+
+ * `OutboundHTLCStateDetails` has a new variant, so exhaustive matches on it need a new arm. An
+   earlier version reading a `ChannelDetails` written now reads the new state as `None`.

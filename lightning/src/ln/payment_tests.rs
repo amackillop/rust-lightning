@@ -24,6 +24,7 @@ use crate::ln::channel::{
 	get_holder_selected_channel_reserve_satoshis, ANCHOR_OUTPUT_VALUE_SATOSHI,
 	EXPIRE_PREV_CONFIG_TICKS,
 };
+use crate::ln::channel_state::{ChannelDetails, OutboundHTLCStateDetails};
 use crate::ln::channelmanager::{
 	Bolt11InvoiceParameters, HTLCForwardInfo, InterceptId, OptionalBolt11PaymentParams, PaymentId,
 	PendingAddHTLCInfo, PendingHTLCRouting, RecentPaymentDetails, BREAKDOWN_TIMEOUT,
@@ -2673,7 +2674,27 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 			.forward_intercepted_htlc(intercept_id, &chan_id, node_c_id, outbound_amt)
 			.unwrap();
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+
+		// The queued forward counts among the channel's pending HTLCs before it is added to it.
+		let outbound_htlcs = |channels: Vec<ChannelDetails>| {
+			let channel = channels.into_iter().find(|c| c.channel_id == chan_id).unwrap();
+			let htlcs = channel.pending_outbound_htlcs.into_iter();
+			htlcs.map(|htlc| (htlc.amount_msat, htlc.htlc_id, htlc.state)).collect::<Vec<_>>()
+		};
+		let queued = vec![(outbound_amt, None, Some(OutboundHTLCStateDetails::AwaitingForward))];
+		assert_eq!(outbound_htlcs(nodes[1].node.list_channels()), queued);
+		assert_eq!(outbound_htlcs(nodes[1].node.list_usable_channels()), queued);
+		assert_eq!(
+			outbound_htlcs(nodes[1].node.list_channels_with_counterparty(&node_c_id)),
+			queued
+		);
+
 		expect_and_process_pending_htlcs(&nodes[1], false);
+		let added = OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd;
+		assert_eq!(
+			outbound_htlcs(nodes[1].node.list_channels()),
+			vec![(outbound_amt, Some(0), Some(added))]
+		);
 
 		let payment_event = {
 			{
