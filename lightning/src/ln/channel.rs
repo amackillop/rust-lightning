@@ -7522,6 +7522,9 @@ pub struct SpliceFundingNegotiated {
 	/// Whether the holder contributed local inputs or outputs to the negotiated splice.
 	pub has_local_contribution: bool,
 
+	/// The id of the request our contribution to the negotiated splice belongs to, if any.
+	pub user_splice_id: Option<u128>,
+
 	/// The features that this channel will operate with.
 	pub channel_type: ChannelTypeFeatures,
 
@@ -7781,6 +7784,12 @@ where
 							.expect("Negotiated funding has an outpoint")
 							.into_bitcoin_outpoint(),
 						has_local_contribution: signing_session.has_local_contribution(),
+						user_splice_id: self.pending_splice.as_ref().and_then(|pending_splice| {
+							pending_splice
+								.negotiation_contribution
+								.as_ref()
+								.and_then(FundingContribution::user_splice_id)
+						}),
 						channel_type: funding.get_channel_type().clone(),
 						funding_redeem_script: funding.get_funding_redeemscript(),
 					});
@@ -10004,6 +10013,8 @@ where
 				}
 
 				let contribution = pending_splice.negotiation_contribution.take();
+				let user_splice_id =
+					contribution.as_ref().and_then(FundingContribution::user_splice_id);
 				pending_splice
 					.negotiated_candidates
 					.push(NegotiatedCandidate { funding, contribution });
@@ -10015,6 +10026,7 @@ where
 				let splice_negotiated = SpliceFundingNegotiated {
 					funding_txo: funding_txo.into_bitcoin_outpoint(),
 					has_local_contribution,
+					user_splice_id,
 					channel_type,
 					funding_redeem_script,
 				};

@@ -1812,6 +1812,13 @@ pub enum Event {
 		channel_type: ChannelTypeFeatures,
 		/// The witness script that is used to lock the channel's funding output to commitment transactions.
 		new_funding_redeem_script: ScriptBuf,
+		/// The id set with [`FundingContribution::with_user_splice_id`] on our contribution to the
+		/// negotiated transaction, naming the request it belongs to.
+		///
+		/// `None` if the contribution carries no id, if the channel was written by a version that
+		/// did not record our contribution, or if the event was written by a version that did not
+		/// record the id.
+		user_splice_id: Option<u128>,
 	},
 	/// Used to indicate that a splice negotiation round for the given `channel_id` has failed.
 	///
@@ -2694,6 +2701,7 @@ impl Writeable for Event {
 				ref new_funding_txo,
 				ref channel_type,
 				ref new_funding_redeem_script,
+				ref user_splice_id,
 			} => {
 				50u8.write(writer)?;
 				write_tlv_fields!(writer, {
@@ -2703,6 +2711,7 @@ impl Writeable for Event {
 					(7, counterparty_node_id, required),
 					(9, new_funding_txo, required),
 					(11, new_funding_redeem_script, required),
+					(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 				});
 			},
 			&Event::SpliceNegotiationFailed {
@@ -3372,6 +3381,7 @@ impl MaybeReadable for Event {
 						(7, counterparty_node_id, required),
 						(9, new_funding_txo, required),
 						(11, new_funding_redeem_script, required),
+						(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 					});
 
 					Ok(Some(Event::SpliceNegotiated {
@@ -3381,6 +3391,7 @@ impl MaybeReadable for Event {
 						new_funding_txo: new_funding_txo.0.unwrap(),
 						channel_type: channel_type.0.unwrap(),
 						new_funding_redeem_script: new_funding_redeem_script.0.unwrap(),
+						user_splice_id,
 					}))
 				};
 				f()
@@ -3486,6 +3497,30 @@ mod tests {
 			let decoded = Event::read(&mut &event.encode()[..]).unwrap().unwrap();
 			assert_eq!(decoded, event);
 		}
+	}
+
+	#[test]
+	fn splice_negotiated_round_trips_its_user_splice_id() {
+		let node_id = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[42; 32]).unwrap(),
+		);
+		let event = |user_splice_id| Event::SpliceNegotiated {
+			channel_id: ChannelId::from_bytes([1; 32]),
+			user_channel_id: 42,
+			counterparty_node_id: node_id,
+			new_funding_txo: OutPoint::null(),
+			channel_type: ChannelTypeFeatures::only_static_remote_key(),
+			new_funding_redeem_script: ScriptBuf::new(),
+			user_splice_id,
+		};
+		let (tagged, untagged) = (event(Some(7)), event(None));
+		for event in [&tagged, &untagged] {
+			assert_eq!(Event::read(&mut &event.encode()[..]).unwrap().unwrap(), *event);
+		}
+		// `None` is written without its TLV (5-byte type, length and 16-byte id), as by a
+		// version that did not record the id.
+		assert_eq!(untagged.encode().len() + 22, tagged.encode().len());
 	}
 
 	#[test]

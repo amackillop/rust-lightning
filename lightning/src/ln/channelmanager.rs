@@ -4770,6 +4770,7 @@ impl<
 							new_funding_txo: splice.funding_txo,
 							channel_type: splice.channel_type,
 							new_funding_redeem_script: splice.funding_redeem_script,
+							user_splice_id: splice.user_splice_id,
 						},
 						None,
 					));
@@ -7392,6 +7393,7 @@ impl<
 											channel_type: splice_negotiated.channel_type,
 											new_funding_redeem_script: splice_negotiated
 												.funding_redeem_script,
+											user_splice_id: splice_negotiated.user_splice_id,
 										},
 										None,
 									));
@@ -11722,6 +11724,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							new_funding_txo: splice_negotiated.funding_txo,
 							channel_type: splice_negotiated.channel_type,
 							new_funding_redeem_script: splice_negotiated.funding_redeem_script,
+							user_splice_id: splice_negotiated.user_splice_id,
 						},
 						None,
 					));
@@ -12839,6 +12842,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 											channel_type: splice_negotiated.channel_type,
 											new_funding_redeem_script: splice_negotiated
 												.funding_redeem_script,
+											user_splice_id: splice_negotiated.user_splice_id,
 										},
 										None,
 									));
@@ -14713,6 +14717,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 									channel_type: splice_negotiated.channel_type,
 									new_funding_redeem_script: splice_negotiated
 										.funding_redeem_script,
+									user_splice_id: splice_negotiated.user_splice_id,
 								},
 								None,
 							));

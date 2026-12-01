@@ -7,8 +7,15 @@
    its prior contribution inherits the prior's id. The id is not part of the contribution's
    equality or hash.
 
+ * `Event::SpliceNegotiated` has a new `user_splice_id` field naming the request our contribution
+   to the negotiated transaction belongs to.
+
 # Backwards Compatibility
 
  * The id is written as odd TLV 1000001 of `FundingContribution`, which this fork keeps clear of
    the types upstream assigns in sequence. An earlier version skips it, and a contribution written
-   by one reads back with no id.
+   by one reads back with no id. The same holds for the new TLV of
+   `Event::SpliceNegotiated`, also type 1000001.
+
+ * `Event::SpliceNegotiated` has a new public field, so exhaustive patterns and struct literals of
+   it need updating.

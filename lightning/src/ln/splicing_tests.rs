@@ -6242,8 +6242,10 @@ fn do_fail_splice_awaiting_signatures_on_channel_close(
 	}
 	if funding_signatures_available {
 		match events.last().unwrap() {
-			Event::SpliceNegotiated { new_funding_txo, .. } => {
+			Event::SpliceNegotiated { new_funding_txo, user_splice_id, .. } => {
 				assert_eq!(*new_funding_txo, splice_funding.0.into_bitcoin_outpoint());
+				assert!(user_splice_id.is_some());
+				assert_eq!(*user_splice_id, contribution.user_splice_id());
 			},
 			other => panic!("Expected SpliceNegotiated, got {other:?}"),
 		}
@@ -12099,8 +12101,8 @@ fn test_splice_rbf_after_counterparty_rbf_aborted() {
 	);
 	assert!(splice_locked.is_none());
 
-	expect_splice_pending_event(&nodes[0], &node_id_1);
-	expect_splice_pending_event(&nodes[1], &node_id_0);
+	assert_eq!(expect_splice_negotiated_event(&nodes[0], &node_id_1).1, Some(id_0));
+	assert_eq!(expect_splice_negotiated_event(&nodes[1], &node_id_0).1, Some(id_1));
 
 	// Step 3: Node 0 initiates RBF. Node 1 has no QuiescentAction, so its prior contribution
 	// is adjusted to the RBF feerate via for_acceptor_at_feerate.
@@ -15605,7 +15607,7 @@ fn test_channel_details_pending_splice() {
 	assert!(splice_locked.is_none());
 	assert_eq!(candidate_txid(&details_0.candidates[0]), splice_tx.compute_txid());
 
-	expect_splice_pending_event(&nodes[0], &node_id_1);
+	assert_eq!(expect_splice_negotiated_event(&nodes[0], &node_id_1).1, id);
 	// The acceptor did not contribute, so it gets no `SpliceNegotiated` event.
 	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 
@@ -15702,7 +15704,7 @@ fn test_channel_details_pending_splice() {
 	);
 	assert!(splice_locked.is_none());
 
-	expect_splice_pending_event(&nodes[0], &node_id_1);
+	assert_eq!(expect_splice_negotiated_event(&nodes[0], &node_id_1).1, id);
 	// The acceptor did not contribute, so it gets no `SpliceNegotiated` event.
 	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 

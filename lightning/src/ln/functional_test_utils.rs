@@ -3333,12 +3333,25 @@ pub fn expect_channel_ready_event<'a, 'b, 'c, 'd>(
 pub fn expect_splice_pending_event<'a, 'b, 'c, 'd>(
 	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
 ) -> ChannelId {
+	expect_splice_negotiated_event(node, expected_counterparty_node_id).0
+}
+
+/// Expects a single `SpliceNegotiated`, returning its channel and the request it names.
+#[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+pub fn expect_splice_negotiated_event<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
+) -> (ChannelId, Option<u128>) {
 	let events = node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match &events[0] {
-		crate::events::Event::SpliceNegotiated { channel_id, counterparty_node_id, .. } => {
+		crate::events::Event::SpliceNegotiated {
+			channel_id,
+			counterparty_node_id,
+			user_splice_id,
+			..
+		} => {
 			assert_eq!(*expected_counterparty_node_id, *counterparty_node_id);
-			*channel_id
+			(*channel_id, *user_splice_id)
 		},
 		_ => panic!("Unexpected event"),
 	}
