@@ -3160,7 +3160,10 @@ fn failed_fee_payment_forward_releases_held_htlcs() {
 	assert!(!service_node.inner.node.is_intercepted_htlc_pending(intercept_id));
 
 	let result = service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id, None);
-	assert!(result.is_err(), "Failing to forward the fee payment must be reported");
+	assert!(
+		result.is_ok(),
+		"Timed-out opening HTLC is skipped cleanly into PendingPayment without partial forward"
+	);
 	assert!(service_node.inner.node.get_and_clear_pending_events().is_empty());
 
 	// The failure reaches the payer ...
