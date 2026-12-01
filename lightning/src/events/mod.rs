@@ -1726,6 +1726,12 @@ pub enum Event {
 		funding_txo: Option<OutPoint>,
 		/// The features that this channel will operate with.
 		channel_type: ChannelTypeFeatures,
+		/// For a splice, the id set with [`FundingContribution::with_user_splice_id`] on our
+		/// contribution to the transaction that locked, naming the request it belongs to.
+		///
+		/// `None` for a channel open, for a splice we did not contribute to or contributed to
+		/// without an id, and for an event written by a version that did not record it.
+		user_splice_id: Option<u128>,
 	},
 	/// Used to indicate that a channel that got past the initial handshake with the given `channel_id` is in the
 	/// process of closure. This includes previously opened channels, and channels that time out from not being funded.
@@ -2600,6 +2606,7 @@ impl Writeable for Event {
 				ref counterparty_node_id,
 				ref funding_txo,
 				ref channel_type,
+				ref user_splice_id,
 			} => {
 				29u8.write(writer)?;
 				write_tlv_fields!(writer, {
@@ -2608,6 +2615,7 @@ impl Writeable for Event {
 					(2, user_channel_id, required),
 					(4, counterparty_node_id, required),
 					(6, channel_type, required),
+					(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 				});
 			},
 			&Event::ChannelPending {
@@ -3232,12 +3240,14 @@ impl MaybeReadable for Event {
 					let mut counterparty_node_id = RequiredWrapper(None);
 					let mut funding_txo = None;
 					let mut channel_type = RequiredWrapper(None);
+					let mut user_splice_id = None;
 					read_tlv_fields!(reader, {
 						(0, channel_id, required),
 						(1, funding_txo, option),
 						(2, user_channel_id, required),
 						(4, counterparty_node_id, required),
 						(6, channel_type, required),
+						(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 					});
 
 					Ok(Some(Event::ChannelReady {
@@ -3246,6 +3256,7 @@ impl MaybeReadable for Event {
 						counterparty_node_id: counterparty_node_id.0.unwrap(),
 						funding_txo,
 						channel_type: channel_type.0.unwrap(),
+						user_splice_id,
 					}))
 				};
 				f()
@@ -3520,6 +3531,28 @@ mod tests {
 		}
 		// `None` is written without its TLV (5-byte type, length and 16-byte id), as by a
 		// version that did not record the id.
+		assert_eq!(untagged.encode().len() + 22, tagged.encode().len());
+	}
+
+	#[test]
+	fn channel_ready_round_trips_its_user_splice_id() {
+		let node_id = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[42; 32]).unwrap(),
+		);
+		let event = |user_splice_id| Event::ChannelReady {
+			channel_id: ChannelId::from_bytes([1; 32]),
+			user_channel_id: 42,
+			counterparty_node_id: node_id,
+			funding_txo: Some(OutPoint::null()),
+			channel_type: ChannelTypeFeatures::only_static_remote_key(),
+			user_splice_id,
+		};
+		let (tagged, untagged) = (event(Some(7)), event(None));
+		for event in [&tagged, &untagged] {
+			assert_eq!(Event::read(&mut &event.encode()[..]).unwrap().unwrap(), *event);
+		}
+		// `None` is written without its TLV, as by a version that did not record the id.
 		assert_eq!(untagged.encode().len() + 22, tagged.encode().len());
 	}
 

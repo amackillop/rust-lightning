@@ -3501,6 +3501,7 @@ macro_rules! emit_initial_channel_ready_event {
 						.get_funding_txo()
 						.map(|outpoint| outpoint.into_bitcoin_outpoint()),
 					channel_type: $channel.funding.get_channel_type().clone(),
+					user_splice_id: None,
 				},
 				None,
 			));
@@ -14301,6 +14302,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					counterparty_node_id: chan.context.get_counterparty_node_id(),
 					funding_txo: Some(splice_promotion.funding_txo.into_bitcoin_outpoint()),
 					channel_type: chan.funding.get_channel_type().clone(),
+					user_splice_id: splice_promotion.user_splice_id,
 				},
 				None,
 			));
@@ -16908,6 +16910,7 @@ pub(super) enum FundingConfirmedMessage {
 	Splice(
 		msgs::SpliceLocked,
 		Option<OutPoint>,
+		Option<u128>,
 		Option<ChannelMonitorUpdate>,
 		Vec<FundingInfo>,
 		Option<SpliceFundingFailed>,
@@ -17013,6 +17016,7 @@ impl<
 									Some(FundingConfirmedMessage::Splice(
 										splice_locked,
 										funding_txo,
+										user_splice_id,
 										monitor_update_opt,
 										discarded_funding,
 										splice_funding_failed,
@@ -17044,6 +17048,7 @@ impl<
 												counterparty_node_id,
 												funding_txo: Some(funding_txo.into_bitcoin_outpoint()),
 												channel_type: funded_channel.funding.get_channel_type().clone(),
+												user_splice_id,
 											}, None));
 											discarded_funding.into_iter().for_each(|funding_info| {
 												let event = Event::DiscardFunding {

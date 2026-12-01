@@ -7582,6 +7582,8 @@ impl SpliceFundingFailed {
 
 pub struct SpliceFundingPromotion {
 	pub funding_txo: OutPoint,
+	/// The id of the request our contribution to the promoted transaction belongs to, if any.
+	pub user_splice_id: Option<u128>,
 	pub monitor_update: Option<ChannelMonitorUpdate>,
 	pub announcement_sigs: Option<msgs::AnnouncementSignatures>,
 	pub discarded_funding: Vec<FundingInfo>,
@@ -12475,7 +12477,7 @@ where
 
 		log_info!(logger, "Promoting splice funding txid {}", splice_txid);
 
-		let (queued_splice_failed, earlier_contributions, later_contributions) = {
+		let (queued_splice_failed, earlier_contributions, later_contributions, user_splice_id) = {
 			let promoted_candidate_idx = pending_splice
 				.negotiated_candidates
 				.iter()
@@ -12545,8 +12547,12 @@ where
 			let later_contributions: Vec<FundingContribution> =
 				candidates.filter_map(|candidate| candidate.contribution).collect();
 			core::mem::swap(&mut self.funding, &mut promoted_candidate.funding);
+			let user_splice_id = promoted_candidate
+				.contribution
+				.as_ref()
+				.and_then(FundingContribution::user_splice_id);
 
-			(queued_splice_failed, earlier_contributions, later_contributions)
+			(queued_splice_failed, earlier_contributions, later_contributions, user_splice_id)
 		};
 
 		let discarded_funding = {
@@ -12641,6 +12647,7 @@ where
 
 		Some(SpliceFundingPromotion {
 			funding_txo,
+			user_splice_id,
 			monitor_update,
 			announcement_sigs,
 			discarded_funding,
@@ -12788,6 +12795,7 @@ where
 
 						let (
 							funding_txo,
+							user_splice_id,
 							monitor_update,
 							announcement_sigs,
 							discarded_funding,
@@ -12797,15 +12805,17 @@ where
 								node_signer, chain_hash, user_config, tx_confirmation_height, logger,
 							).map(|splice_promotion| (
 								Some(splice_promotion.funding_txo),
+								splice_promotion.user_splice_id,
 								splice_promotion.monitor_update,
 								splice_promotion.announcement_sigs,
 								splice_promotion.discarded_funding,
 								splice_promotion.splice_funding_failed,
-							)).unwrap_or((None, None, None, Vec::new(), None));
+							)).unwrap_or((None, None, None, None, Vec::new(), None));
 
 						return Ok((Some(FundingConfirmedMessage::Splice(
 							splice_locked,
 							funding_txo,
+							user_splice_id,
 							monitor_update,
 							discarded_funding,
 							splice_funding_failed,
@@ -13006,6 +13016,7 @@ where
 
 					let (
 						funding_txo,
+						user_splice_id,
 						monitor_update,
 						announcement_sigs,
 						discarded_funding,
@@ -13018,16 +13029,18 @@ where
 						})
 						.map(|splice_promotion| (
 							Some(splice_promotion.funding_txo),
+							splice_promotion.user_splice_id,
 							splice_promotion.monitor_update,
 							splice_promotion.announcement_sigs,
 							splice_promotion.discarded_funding,
 							splice_promotion.splice_funding_failed,
 						))
-						.unwrap_or((None, None, None, Vec::new(), None));
+						.unwrap_or((None, None, None, None, Vec::new(), None));
 
 					return Ok((Some(FundingConfirmedMessage::Splice(
 						splice_locked,
 						funding_txo,
+						user_splice_id,
 						monitor_update,
 						discarded_funding,
 						splice_funding_failed,

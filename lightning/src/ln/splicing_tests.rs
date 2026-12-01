@@ -819,6 +819,8 @@ pub fn splice_channel<'a, 'b, 'c, 'd>(
 
 pub struct SpliceLockedResult {
 	pub stfu: Option<MessageSendEvent>,
+	/// The splice request each node's `ChannelReady` names, node_a's first.
+	pub user_splice_ids: [Option<u128>; 2],
 	pub node_a_discarded: Vec<(Vec<bitcoin::OutPoint>, Vec<ScriptBuf>)>,
 	pub node_b_discarded: Vec<(Vec<bitcoin::OutPoint>, Vec<ScriptBuf>)>,
 }
@@ -928,10 +930,14 @@ fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 
 	let mut node_a_discarded = Vec::new();
 	let mut node_b_discarded = Vec::new();
+	let mut user_splice_ids = [None; 2];
 	for (idx, node) in [node_a, node_b].into_iter().enumerate() {
 		let events = node.node.get_and_clear_pending_events();
 		assert!(!events.is_empty(), "Expected at least ChannelReady, got {events:?}");
-		assert!(matches!(events[0], Event::ChannelReady { .. }));
+		match events[0] {
+			Event::ChannelReady { user_splice_id, .. } => user_splice_ids[idx] = user_splice_id,
+			ref other => panic!("Expected ChannelReady, got {other:?}"),
+		}
 		let discarded = if idx == 0 { &mut node_a_discarded } else { &mut node_b_discarded };
 		let mut saw_failed_rbf = false;
 		for event in &events[1..] {
@@ -1006,7 +1012,12 @@ fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 		}
 	}
 
-	SpliceLockedResult { stfu: node_a_stfu.or(node_b_stfu), node_a_discarded, node_b_discarded }
+	SpliceLockedResult {
+		stfu: node_a_stfu.or(node_b_stfu),
+		user_splice_ids,
+		node_a_discarded,
+		node_b_discarded,
+	}
 }
 
 pub fn lock_rbf_splice_after_blocks<'a, 'b, 'c, 'd>(
@@ -1698,6 +1709,8 @@ fn test_splice_in() {
 	provide_utxo_reserves(&nodes, 2, utxo_value);
 
 	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let user_splice_id = funding_contribution.user_splice_id();
+	assert!(user_splice_id.is_some());
 
 	let (splice_tx, new_funding_script) =
 		splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
@@ -1719,7 +1732,9 @@ fn test_splice_in() {
 	assert!(htlc_limit_msat < initial_channel_value_sat * 1000);
 	let _ = send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
 
-	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	// Node 1 did not contribute, so its ChannelReady names no request.
+	let locked = lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	assert_eq!(locked.user_splice_ids, [user_splice_id, None]);
 
 	let htlc_limit_msat = nodes[0].node.list_channels()[0].next_outbound_htlc_limit_msat;
 	assert!(htlc_limit_msat > initial_channel_value_sat);
@@ -8811,6 +8826,7 @@ fn test_splice_rbf_discard_unique_contribution() {
 		vec![splice_out_output.clone()],
 	);
 	let round_0_inputs: Vec<_> = funding_contribution.contributed_inputs().collect();
+	assert!(funding_contribution.user_splice_id().is_some());
 	assert!(!round_0_inputs.is_empty());
 
 	let (first_splice_tx, new_funding_script) =
@@ -8830,7 +8846,9 @@ fn test_splice_rbf_discard_unique_contribution() {
 		.add_value(added_value)
 		.unwrap()
 		.build()
-		.unwrap();
+		.unwrap()
+		.with_user_splice_id(next_user_splice_id());
+	let round_1_user_splice_id = funding_contribution.user_splice_id();
 	nodes[0]
 		.node
 		.funding_contributed(&channel_id, &node_id_1, funding_contribution.clone(), None)
@@ -8864,6 +8882,7 @@ fn test_splice_rbf_discard_unique_contribution() {
 		ANTI_REORG_DELAY - 1,
 		&[first_splice_tx.compute_txid()],
 	);
+	assert_eq!(result.user_splice_ids, [round_1_user_splice_id, None]);
 
 	// Node 0's round 0 inputs are NOT in the promoted tx (which uses round 1's fresh UTXOs),
 	// so they appear as unique contributions to discard. The splice-out output also survives
@@ -10961,7 +10980,9 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 		.add_input(input_a.clone())
 		.unwrap()
 		.build()
-		.unwrap();
+		.unwrap()
+		.with_user_splice_id(next_user_splice_id());
+	let round_0_user_splice_id = round_0_contribution.user_splice_id();
 	nodes[0]
 		.node
 		.funding_contributed(&channel_id, &node_id_1, round_0_contribution.clone(), None)
@@ -10972,7 +10993,8 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 	// Each RBF round amends the prior round, swapping one input for another.
 	let rbf_round = |removed: &bitcoin::OutPoint,
 	                 added: ConfirmedUtxo,
-	                 replaced_tx: &Transaction|
+	                 replaced_tx: &Transaction,
+	                 user_splice_id: u128|
 	 -> Transaction {
 		let template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
 		let rbf_feerate = template.min_rbf_feerate().unwrap();
@@ -10983,7 +11005,8 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 			.add_input(added)
 			.unwrap()
 			.build()
-			.unwrap();
+			.unwrap()
+			.with_user_splice_id(user_splice_id);
 		nodes[0]
 			.node
 			.funding_contributed(&channel_id, &node_id_1, contribution.clone(), None)
@@ -11009,8 +11032,9 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 	// Round 1 swaps A for B, and round 2 swaps B back for A.
 	let input_b = new_input();
 	let outpoint_b = input_b.outpoint();
-	let round_1_tx = rbf_round(&outpoint_a, input_b, &round_0_tx);
-	let round_2_tx = rbf_round(&outpoint_b, input_a, &round_1_tx);
+	// Each round serves its own request, so only round 0's lock names round 0's.
+	let round_1_tx = rbf_round(&outpoint_a, input_b, &round_0_tx, next_user_splice_id());
+	let round_2_tx = rbf_round(&outpoint_b, input_a, &round_1_tx, next_user_splice_id());
 	let candidates = splice_candidates(&nodes[0], &channel_id);
 	let round_2_contribution = candidates.last().unwrap().contribution.as_ref().unwrap();
 	assert_eq!(round_2_contribution.contributed_inputs().collect::<Vec<_>>(), vec![outpoint_a]);
@@ -11025,6 +11049,7 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 		&[round_1_tx.compute_txid(), round_2_tx.compute_txid()],
 	);
 	assert!(locked.stfu.is_none());
+	assert_eq!(locked.user_splice_ids, [round_0_user_splice_id, None]);
 	assert_eq!(
 		locked.node_a_discarded,
 		vec![(vec![outpoint_b], vec![]), (vec![outpoint_a], vec![])]
@@ -16270,6 +16295,8 @@ fn test_queued_rbf_fails_when_chain_event_promotes_splice() {
 	let added_value = Amount::from_sat(50_000);
 	provide_utxo_reserves(&nodes, 2, added_value * 2);
 	let prior_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let user_splice_id = prior_contribution.user_splice_id();
+	assert!(user_splice_id.is_some());
 	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, prior_contribution);
 
 	let script_pubkey = nodes[1].wallet_source.get_change_script().unwrap();
@@ -16303,7 +16330,11 @@ fn test_queued_rbf_fails_when_chain_event_promotes_splice() {
 
 	let events = nodes[0].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 3, "{events:?}");
-	assert!(matches!(events[0], Event::ChannelReady { .. }));
+	// The chain-event promotion names the request.
+	match events[0] {
+		Event::ChannelReady { user_splice_id: id, .. } => assert_eq!(id, user_splice_id),
+		ref other => panic!("Expected ChannelReady, got {other:?}"),
+	}
 	match &events[1] {
 		Event::DiscardFunding {
 			funding_info: FundingInfo::Contribution { inputs, outputs },
@@ -16342,7 +16373,8 @@ fn test_queued_rbf_fails_when_chain_event_promotes_splice() {
 
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1, "{events:?}");
-	assert!(matches!(events[0], Event::ChannelReady { .. }));
+	// Node 1 did not contribute.
+	assert!(matches!(events[0], Event::ChannelReady { user_splice_id: None, .. }));
 	check_added_monitors(&nodes[1], 1);
 
 	let announcement_sigs_1 =

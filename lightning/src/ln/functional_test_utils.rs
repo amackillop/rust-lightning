@@ -1751,13 +1751,13 @@ pub fn open_zero_conf_channel_with_value<'a, 'b, 'c, 'd>(
 		MessageSendEvent::SendChannelReady { node_id, msg } => {
 			assert_eq!(*node_id, initiator_node_id);
 			initiator.node.handle_channel_ready(receiver_node_id, &msg);
-			expect_channel_ready_event(&initiator, &receiver_node_id);
+			assert_eq!(expect_channel_ready_event(initiator, &receiver_node_id), None);
 		},
 		_ => panic!("Unexpected event"),
 	}
 
 	receiver.node.handle_channel_ready(initiator_node_id, &as_channel_ready);
-	expect_channel_ready_event(&receiver, &initiator_node_id);
+	assert_eq!(expect_channel_ready_event(receiver, &initiator_node_id), None);
 
 	let as_channel_update =
 		get_event_msg!(initiator, MessageSendEvent::SendChannelUpdate, receiver_node_id);
@@ -1879,7 +1879,7 @@ pub fn create_chan_between_nodes_with_value_confirm<'a, 'b, 'c: 'd, 'd>(
 	create_chan_between_nodes_with_value_confirm_first(node_a, node_b, tx, conf_height);
 	confirm_transaction_at(node_a, tx, conf_height);
 	connect_blocks(node_a, CHAN_CONFIRM_DEPTH - 1);
-	expect_channel_ready_event(&node_a, &node_b.node.get_our_node_id());
+	assert_eq!(expect_channel_ready_event(node_a, &node_b.node.get_our_node_id()), None);
 	create_chan_between_nodes_with_value_confirm_second(node_b, node_a)
 }
 
@@ -1939,7 +1939,7 @@ pub fn create_channel_manual_funding<'a, 'b, 'c: 'd, 'd>(
 				let as_channel_ready =
 					get_event_msg!(node_a, MessageSendEvent::SendChannelReady, node_b_id);
 				node_b.node.handle_channel_ready(node_a_id, &as_channel_ready);
-				expect_channel_ready_event(node_b, &node_a_id);
+				assert_eq!(expect_channel_ready_event(node_b, &node_a_id), None);
 			},
 			_ => panic!("Unexpected event"),
 		}
@@ -2036,7 +2036,7 @@ pub fn create_chan_between_nodes_with_value_b<'a, 'b, 'c>(
 
 	*node_a.network_chan_count.borrow_mut() += 1;
 
-	expect_channel_ready_event(&node_b, &node_a_id);
+	assert_eq!(expect_channel_ready_event(node_b, &node_a_id), None);
 	((*announcement).clone(), as_update, bs_update)
 }
 
@@ -3316,14 +3316,16 @@ pub fn expect_channel_pending_event<'a, 'b, 'c, 'd>(
 }
 
 #[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+/// Expects a single `ChannelReady`, returning the splice request it names.
 pub fn expect_channel_ready_event<'a, 'b, 'c, 'd>(
 	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
-) {
+) -> Option<u128> {
 	let events = node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		crate::events::Event::ChannelReady { ref counterparty_node_id, .. } => {
+		crate::events::Event::ChannelReady { ref counterparty_node_id, user_splice_id, .. } => {
 			assert_eq!(*expected_counterparty_node_id, *counterparty_node_id);
+			user_splice_id
 		},
 		_ => panic!("Unexpected event"),
 	}
