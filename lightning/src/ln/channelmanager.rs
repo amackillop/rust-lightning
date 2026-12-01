@@ -2955,6 +2955,9 @@ pub struct ChannelManager<
 	/// 2. HTLCs that are being held on behalf of an often-offline sender until receipt of a
 	///    [`ReleaseHeldHtlc`] onion message from an often-offline recipient
 	pending_intercepted_htlcs: Mutex<HashMap<InterceptId, PendingAddHTLCInfo>>,
+	/// Intercepted HTLCs forwarded to a ready but disconnected channel, held until
+	/// `channel_reestablish` clears the peer-disconnected flag.
+	pending_reestablish_forwards: Mutex<HashMap<(PublicKey, ChannelId), Vec<PendingAddHTLCInfo>>>,
 
 	/// Outbound SCID Alias -> pending `update_add_htlc`s to decode.
 	/// We use the scid alias because regular scids may change if a splice occurs.
@@ -3966,6 +3969,7 @@ impl<
 			decode_update_add_htlcs: Mutex::new(new_hash_map()),
 			claimable_payments: Mutex::new(ClaimablePayments { claimable_payments: new_hash_map(), pending_claiming_payments: new_hash_map() }),
 			pending_intercepted_htlcs: Mutex::new(new_hash_map()),
+			pending_reestablish_forwards: Mutex::new(new_hash_map()),
 			short_to_chan_info: FairRwLock::new(new_hash_map()),
 
 			our_network_pubkey,
@@ -4255,19 +4259,36 @@ impl<
 			})
 			.collect();
 		let mut by_channel: HashMap<ChannelId, Vec<QueuedForwardHTLC>> = new_hash_map();
-		if queued.is_empty() {
-			return by_channel;
+		if !queued.is_empty() {
+			let short_to_chan_info = self.short_to_chan_info.read().unwrap();
+			for (short_channel_id, htlc) in queued {
+				match short_to_chan_info.get(&short_channel_id) {
+					Some((node_id, channel_id))
+						if counterparty_node_id
+							.map_or(true, |counterparty| counterparty == node_id) =>
+					{
+						by_channel.entry(*channel_id).or_insert_with(Vec::new).push(htlc);
+					},
+					_ => {},
+				}
+			}
 		}
-		let short_to_chan_info = self.short_to_chan_info.read().unwrap();
-		for (short_channel_id, htlc) in queued {
-			match short_to_chan_info.get(&short_channel_id) {
-				Some((node_id, channel_id))
-					if counterparty_node_id
-						.map_or(true, |counterparty| counterparty == node_id) =>
-				{
-					by_channel.entry(*channel_id).or_insert_with(Vec::new).push(htlc);
-				},
-				_ => {},
+		for ((node_id, channel_id), forwards) in
+			self.pending_reestablish_forwards.lock().unwrap().iter()
+		{
+			if counterparty_node_id.map_or(true, |counterparty| counterparty == node_id) {
+				for PendingAddHTLCInfo { forward_info, .. } in forwards {
+					if matches!(forward_info.routing, PendingHTLCRouting::Forward { .. }) {
+						by_channel.entry(*channel_id).or_insert_with(Vec::new).push(
+							QueuedForwardHTLC {
+								amount_msat: forward_info.outgoing_amt_msat,
+								cltv_expiry: forward_info.outgoing_cltv_value,
+								payment_hash: forward_info.payment_hash,
+								skimmed_fee_msat: forward_info.skimmed_fee_msat,
+							},
+						);
+					}
+				}
 			}
 		}
 		by_channel
@@ -4703,6 +4724,26 @@ impl<
 			let reason = HTLCFailReason::from_failure_code(failure_reason);
 			let failure_type = source.failure_type(counterparty_node_id, channel_id);
 			self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, failure_type, None);
+		}
+		let dropped_reestablish_forwards = self
+			.pending_reestablish_forwards
+			.lock()
+			.unwrap()
+			.remove(&(shutdown_res.counterparty_node_id, shutdown_res.channel_id));
+		if let Some(forwards) = dropped_reestablish_forwards {
+			let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::ChannelClosed);
+			for htlc in forwards {
+				let source = HTLCSource::PreviousHopData(htlc.htlc_previous_hop_data());
+				let failure_type = source
+					.failure_type(shutdown_res.counterparty_node_id, shutdown_res.channel_id);
+				self.fail_htlc_backwards_internal(
+					&source,
+					&htlc.forward_info.payment_hash,
+					&reason,
+					failure_type,
+					None,
+				);
+			}
 		}
 		if let Some((_, funding_txo, _channel_id, monitor_update)) = shutdown_res.monitor_update {
 			debug_assert!(false, "This should have been handled in `convert_channel_err`");
@@ -7758,14 +7799,17 @@ impl<
 	) -> Result<(), APIError> {
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
-		let outbound_scid_alias = {
+		let forward_if_connected = {
 			let peer_state_lock = self.per_peer_state.read().unwrap();
 			let peer_state_mutex = peer_state_lock
 				.get(&next_node_id)
 				.ok_or_else(|| APIError::no_such_peer(&next_node_id))?;
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
-			match peer_state.channel_by_id.get(next_hop_channel_id) {
+			let (outbound_scid_alias, is_connected) = match peer_state
+				.channel_by_id
+				.get(next_hop_channel_id)
+			{
 				Some(chan) => {
 					if let Some(funded_chan) = chan.as_funded() {
 						if !funded_chan.context.is_usable() {
@@ -7775,7 +7819,7 @@ impl<
 								),
 							});
 						}
-						funded_chan.context.outbound_scid_alias()
+						(funded_chan.context.outbound_scid_alias(), funded_chan.context.is_connected())
 					} else {
 						return Err(APIError::ChannelUnavailable {
 						err: format!(
@@ -7800,56 +7844,79 @@ impl<
 						&next_node_id,
 					));
 				},
-			}
-		};
+			};
 
-		let payment = self
-			.pending_intercepted_htlcs
-			.lock()
-			.unwrap()
-			.remove(&intercept_id)
-			.ok_or_else(|| APIError::APIMisuseError {
-				err: format!("Payment with intercept id {} not found", log_bytes!(intercept_id.0)),
-			})?;
+			let payment = self
+				.pending_intercepted_htlcs
+				.lock()
+				.unwrap()
+				.remove(&intercept_id)
+				.ok_or_else(|| APIError::APIMisuseError {
+					err: format!(
+						"Payment with intercept id {} not found",
+						log_bytes!(intercept_id.0)
+					),
+				})?;
 
-		let routing = match payment.forward_info.routing {
-			PendingHTLCRouting::Forward {
-				onion_packet,
-				blinded,
-				incoming_cltv_expiry,
-				hold_htlc,
-				..
-			} => {
-				debug_assert!(hold_htlc.is_none(), "Held intercept HTLCs should not be surfaced in an event until the recipient comes online");
+			let routing = match payment.forward_info.routing {
 				PendingHTLCRouting::Forward {
 					onion_packet,
 					blinded,
 					incoming_cltv_expiry,
 					hold_htlc,
-					short_channel_id: outbound_scid_alias,
-				}
-			},
-			_ => unreachable!(), // Only `PendingHTLCRouting::Forward`s are intercepted
-		};
-		let skimmed_fee_msat =
-			payment.forward_info.outgoing_amt_msat.saturating_sub(amt_to_forward_msat);
-		let pending_htlc_info = PendingHTLCInfo {
-			skimmed_fee_msat: if skimmed_fee_msat == 0 { None } else { Some(skimmed_fee_msat) },
-			outgoing_amt_msat: amt_to_forward_msat,
-			routing,
-			..payment.forward_info
+					..
+				} => {
+					debug_assert!(hold_htlc.is_none(), "Held intercept HTLCs should not be surfaced in an event until the recipient comes online");
+					PendingHTLCRouting::Forward {
+						onion_packet,
+						blinded,
+						incoming_cltv_expiry,
+						hold_htlc,
+						short_channel_id: outbound_scid_alias,
+					}
+				},
+				_ => unreachable!(), // Only `PendingHTLCRouting::Forward`s are intercepted
+			};
+			let skimmed_fee_msat =
+				payment.forward_info.outgoing_amt_msat.saturating_sub(amt_to_forward_msat);
+			let pending_htlc_info = PendingHTLCInfo {
+				skimmed_fee_msat: if skimmed_fee_msat == 0 {
+					None
+				} else {
+					Some(skimmed_fee_msat)
+				},
+				outgoing_amt_msat: amt_to_forward_msat,
+				routing,
+				..payment.forward_info
+			};
+
+			let forward = PendingAddHTLCInfo {
+				prev_outbound_scid_alias: payment.prev_outbound_scid_alias,
+				prev_htlc_id: payment.prev_htlc_id,
+				prev_counterparty_node_id: payment.prev_counterparty_node_id,
+				prev_channel_id: payment.prev_channel_id,
+				prev_funding_outpoint: payment.prev_funding_outpoint,
+				prev_user_channel_id: payment.prev_user_channel_id,
+				forward_info: pending_htlc_info,
+			};
+
+			if is_connected {
+				Some(forward)
+			} else {
+				// Hold under the peer lock so a concurrent `channel_reestablish` cannot miss it.
+				self.pending_reestablish_forwards
+					.lock()
+					.unwrap()
+					.entry((next_node_id, *next_hop_channel_id))
+					.or_default()
+					.push(forward);
+				None
+			}
 		};
 
-		let forward = [PendingAddHTLCInfo {
-			prev_outbound_scid_alias: payment.prev_outbound_scid_alias,
-			prev_htlc_id: payment.prev_htlc_id,
-			prev_counterparty_node_id: payment.prev_counterparty_node_id,
-			prev_channel_id: payment.prev_channel_id,
-			prev_funding_outpoint: payment.prev_funding_outpoint,
-			prev_user_channel_id: payment.prev_user_channel_id,
-			forward_info: pending_htlc_info,
-		}];
-		self.forward_htlcs(forward);
+		if let Some(forward) = forward_if_connected {
+			self.forward_htlcs([forward]);
+		}
 		Ok(())
 	}
 
@@ -13955,7 +14022,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 	#[rustfmt::skip]
 	fn internal_channel_reestablish(&self, counterparty_node_id: &PublicKey, msg: &msgs::ChannelReestablish) -> Result<(), MsgHandleErrInternal> {
-		let (post_splice_locked_update, holding_cell_res) = {
+		let (post_splice_locked_update, reestablish_forwards, holding_cell_res) = {
 			let per_peer_state = self.per_peer_state.read().unwrap();
 
 			let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
@@ -13964,7 +14031,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			let logger = WithContext::from(&self.logger, Some(*counterparty_node_id), Some(msg.channel_id), None);
 			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 			let peer_state = &mut *peer_state_lock;
-			let post_splice_locked_update = match peer_state.channel_by_id.entry(msg.channel_id) {
+			let (post_splice_locked_update, reestablish_forwards) = match peer_state.channel_by_id.entry(msg.channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
 						// Currently, we expect all holding cell update_adds to be dropped on peer
@@ -14038,7 +14105,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						// A reestablish may infer a missed `splice_locked`; apply it before freeing
 						// holding cells so we don't generate commitment updates against stale splice
 						// state.
-						if let Some(splice_locked) = inferred_splice_locked {
+						let post_splice_locked_update = if let Some(splice_locked) = inferred_splice_locked {
 							let result = self.internal_splice_locked_with_funded_channel(
 								counterparty_node_id,
 								&splice_locked,
@@ -14051,7 +14118,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							try_channel_entry!(self, peer_state, result, chan_entry)
 						} else {
 							None
-						}
+						};
+						let reestablish_forwards = if chan.context.is_connected() {
+							self.pending_reestablish_forwards
+								.lock()
+								.unwrap()
+								.remove(&(*counterparty_node_id, msg.channel_id))
+						} else {
+							None
+						};
+						(post_splice_locked_update, reestablish_forwards)
 					} else {
 						return try_channel_entry!(self, peer_state, Err(ChannelError::close(
 							"Got a channel_reestablish message for an unfunded channel!".into())), chan_entry);
@@ -14092,13 +14168,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			};
 
 			let holding_cell_res = self.check_free_peer_holding_cells(peer_state);
-			(post_splice_locked_update, holding_cell_res)
+			(post_splice_locked_update, reestablish_forwards, holding_cell_res)
 		};
 
 		if let Some(data) = post_splice_locked_update {
 			let _ = self.handle_post_monitor_update_chan_resume(data);
 		}
 		self.handle_holding_cell_free_result(holding_cell_res);
+		if let Some(forwards) = reestablish_forwards {
+			self.forward_htlcs(forwards);
+		}
 
 		Ok(())
 	}
@@ -17370,6 +17449,44 @@ impl<
 					true
 				}
 			});
+			mem::drop(intercepted_htlcs);
+
+			let mut reestablish_forwards = self.pending_reestablish_forwards.lock().unwrap();
+			reestablish_forwards.retain(|(counterparty_node_id, channel_id), forwards| {
+				forwards.retain(|htlc| {
+					if height
+						>= htlc.forward_info.outgoing_cltv_value.saturating_sub(HTLC_FAIL_BACK_BUFFER)
+					{
+						let prev_hop_data =
+							HTLCSource::PreviousHopData(htlc.htlc_previous_hop_data());
+						timed_out_htlcs.push((
+							prev_hop_data,
+							htlc.forward_info.payment_hash,
+							HTLCFailReason::from_failure_code(
+								LocalHTLCFailureReason::ForwardExpiryBuffer,
+							),
+							HTLCHandlingFailureType::Forward {
+								node_id: Some(*counterparty_node_id),
+								channel_id: *channel_id,
+							},
+						));
+						let logger = WithContext::from(
+							&self.logger,
+							Some(*counterparty_node_id),
+							Some(*channel_id),
+							Some(htlc.forward_info.payment_hash),
+						);
+						log_trace!(
+							logger,
+							"Timing out intercepted HTLC awaiting channel_reestablish"
+						);
+						false
+					} else {
+						true
+					}
+				});
+				!forwards.is_empty()
+			});
 		}
 
 		for (failure, counterparty_node_id) in failed_channels {
@@ -19174,6 +19291,7 @@ impl<
 		}
 
 		let our_pending_intercepts = self.pending_intercepted_htlcs.lock().unwrap();
+		let our_pending_reestablish_forwards = self.pending_reestablish_forwards.lock().unwrap();
 
 		// Since some FundingNegotiation variants and contributions queued waiting on quiescence
 		// are not persisted, any splice in such state must be failed upon reload. However, as the
@@ -19274,6 +19392,11 @@ impl<
 		if our_pending_intercepts.len() != 0 {
 			pending_intercepted_htlcs = Some(our_pending_intercepts);
 		}
+		let pending_reestablish_forwards: Vec<((PublicKey, ChannelId), &PendingAddHTLCInfo)> =
+			our_pending_reestablish_forwards
+				.iter()
+				.flat_map(|(key, forwards)| forwards.iter().map(move |fwd| (*key, fwd)))
+				.collect();
 
 		let mut pending_claiming_payments = Some(&claimable_payments.pending_claiming_payments);
 		if pending_claiming_payments.as_ref().unwrap().is_empty() {
@@ -19319,6 +19442,7 @@ impl<
 			(19, peer_storage_dir, optional_vec),
 			(21, WithoutLength(&self.flow.writeable_async_receive_offer_cache()), required),
 			(23, self.best_block.read().unwrap().previous_blocks, required),
+			(1_000_001, pending_reestablish_forwards, optional_vec),
 		});
 
 		Ok(())
@@ -19415,6 +19539,7 @@ pub(super) struct ChannelManagerData<SP: SignerProvider> {
 	// `Channel{Monitor}` data.
 	forward_htlcs_legacy: HashMap<u64, Vec<HTLCForwardInfo>>,
 	pending_intercepted_htlcs_legacy: HashMap<InterceptId, PendingAddHTLCInfo>,
+	pending_reestablish_forwards_legacy: HashMap<(PublicKey, ChannelId), Vec<PendingAddHTLCInfo>>,
 	decode_update_add_htlcs_legacy: HashMap<u64, Vec<msgs::UpdateAddHTLC>>,
 	// The `ChannelManager` version that was written.
 	version: u8,
@@ -19573,6 +19698,9 @@ impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
 
 		let mut pending_intercepted_htlcs_legacy: Option<HashMap<InterceptId, PendingAddHTLCInfo>> =
 			None;
+		let mut pending_reestablish_forwards_vec: Option<
+			Vec<((PublicKey, ChannelId), PendingAddHTLCInfo)>,
+		> = None;
 		let mut decode_update_add_htlcs_legacy: Option<HashMap<u64, Vec<msgs::UpdateAddHTLC>>> =
 			None;
 		// pending_outbound_payments_no_retry is for compatibility with 0.0.101 clients.
@@ -19621,6 +19749,7 @@ impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
 			(19, peer_storage_dir, optional_vec),
 			(21, async_receive_offer_cache, (default_value, async_receive_offer_cache)),
 			(23, best_block_previous_blocks, option),
+			(1_000_001, pending_reestablish_forwards_vec, optional_vec),
 		});
 
 		// Merge legacy pending_outbound_payments fields into a single HashMap.
@@ -19731,6 +19860,13 @@ impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
 			highest_seen_timestamp,
 			pending_intercepted_htlcs_legacy: pending_intercepted_htlcs_legacy
 				.unwrap_or_else(new_hash_map),
+			pending_reestablish_forwards_legacy: pending_reestablish_forwards_vec
+				.unwrap_or_default()
+				.into_iter()
+				.fold(new_hash_map(), |mut acc, (key, fwd)| {
+					acc.entry(key).or_default().push(fwd);
+					acc
+				}),
 			pending_outbound_payments,
 			pending_claiming_payments: pending_claiming_payments.unwrap_or_else(new_hash_map),
 			received_network_pubkey,
@@ -20034,6 +20170,7 @@ impl<
 			mut pending_events_read,
 			highest_seen_timestamp,
 			mut pending_intercepted_htlcs_legacy,
+			mut pending_reestablish_forwards_legacy,
 			pending_outbound_payments,
 			pending_claiming_payments,
 			received_network_pubkey,
@@ -20805,6 +20942,7 @@ impl<
 									&mut forward_htlcs_legacy,
 									&mut pending_events_read,
 									&mut pending_intercepted_htlcs_legacy,
+									&mut pending_reestablish_forwards_legacy,
 									&mut decode_update_add_htlcs,
 									&mut decode_update_add_htlcs_legacy,
 									prev_hop_data,
@@ -20821,6 +20959,7 @@ impl<
 										&mut forward_htlcs_legacy,
 										&mut pending_events_read,
 										&mut pending_intercepted_htlcs_legacy,
+										&mut pending_reestablish_forwards_legacy,
 										&mut decode_update_add_htlcs,
 										&mut decode_update_add_htlcs_legacy,
 										prev_hop_data,
@@ -21186,6 +21325,27 @@ impl<
 			}
 		}
 
+		pending_reestablish_forwards_legacy.retain(|(counterparty_node_id, channel_id), forwards| {
+			let chan_exists = per_peer_state.get(counterparty_node_id).map_or(false, |peer| {
+				peer.lock().unwrap().channel_by_id.contains_key(channel_id)
+			});
+			if !chan_exists {
+				for htlc in forwards.drain(..) {
+					failed_htlcs.push((
+						HTLCSource::PreviousHopData(htlc.htlc_previous_hop_data()),
+						htlc.forward_info.payment_hash,
+						*counterparty_node_id,
+						*channel_id,
+						LocalHTLCFailureReason::ChannelClosed,
+						None,
+					));
+				}
+				false
+			} else {
+				!forwards.is_empty()
+			}
+		});
+
 		if reconstruct_manager_from_monitors {
 			// De-duplicate HTLCs that are present in both `failed_htlcs` and `decode_update_add_htlcs`.
 			// Omitting this de-duplication could lead to redundant HTLC processing and/or bugs.
@@ -21212,6 +21372,17 @@ impl<
 					);
 				}
 			}
+
+			for forwards in pending_reestablish_forwards_legacy.values() {
+				for htlc in forwards {
+					dedup_decode_update_add_htlcs(
+						&mut decode_update_add_htlcs,
+						&htlc.htlc_previous_hop_data(),
+						"HTLC is already awaiting channel_reestablish to forward",
+						&args.logger,
+					);
+				}
+			}
 		}
 
 		let (decode_update_add_htlcs, forward_htlcs, pending_intercepted_htlcs) =
@@ -21224,6 +21395,7 @@ impl<
 					pending_intercepted_htlcs_legacy,
 				)
 			};
+		let pending_reestablish_forwards = pending_reestablish_forwards_legacy;
 
 		// If we have a pending intercept HTLC present but no corresponding event, add that now rather
 		// than relying on the user having persisted the event prior to shutdown.
@@ -21295,6 +21467,7 @@ impl<
 			inbound_payment_key: expanded_inbound_key,
 			pending_outbound_payments: pending_outbounds,
 			pending_intercepted_htlcs: Mutex::new(pending_intercepted_htlcs),
+			pending_reestablish_forwards: Mutex::new(pending_reestablish_forwards),
 
 			forward_htlcs: Mutex::new(forward_htlcs),
 			decode_update_add_htlcs: Mutex::new(decode_update_add_htlcs),
@@ -21725,6 +21898,7 @@ fn reconcile_pending_htlcs_with_monitor(
 	forward_htlcs_legacy: &mut HashMap<u64, Vec<HTLCForwardInfo>>,
 	pending_events_read: &mut VecDeque<(Event, Option<EventCompletionAction>)>,
 	pending_intercepted_htlcs_legacy: &mut HashMap<InterceptId, PendingAddHTLCInfo>,
+	pending_reestablish_forwards_legacy: &mut HashMap<(PublicKey, ChannelId), Vec<PendingAddHTLCInfo>>,
 	decode_update_add_htlcs: &mut HashMap<u64, Vec<msgs::UpdateAddHTLC>>,
 	decode_update_add_htlcs_legacy: &mut HashMap<u64, Vec<msgs::UpdateAddHTLC>>,
 	prev_hop_data: HTLCPreviousHopData, logger: &impl Logger, payment_hash: PaymentHash,
@@ -21782,6 +21956,16 @@ fn reconcile_pending_htlcs_with_monitor(
 			});
 			false
 		} else { true }
+	});
+	pending_reestablish_forwards_legacy.retain(|_, forwards| {
+		forwards.retain(|htlc_info| {
+			if pending_forward_matches_htlc(htlc_info) {
+				log_info!(logger, "Removing pending reestablish forward HTLC with hash {} as it was forwarded to the closed channel {}",
+					payment_hash, channel_id);
+				false
+			} else { true }
+		});
+		!forwards.is_empty()
 	});
 }
 

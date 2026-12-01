@@ -6348,3 +6348,225 @@ fn bolt11_multi_node_mpp_with_retry() {
 		panic!("{payment_sent_b:?}");
 	}
 }
+
+#[derive(PartialEq, Eq)]
+enum DisconnectedInterceptOutcome {
+	ReestablishAfterReload,
+	Timeout,
+	ChannelClose,
+}
+
+fn do_test_forward_intercepted_htlc_while_disconnected(outcome: DisconnectedInterceptOutcome) {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut intercept_cfg = test_default_channel_config();
+	intercept_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+	let configs = [None, Some(intercept_cfg.clone()), Some(test_default_channel_config())];
+	let persister;
+	let new_chain_monitor;
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
+	let node_1_deserialized;
+	let mut nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (node_a_id, node_b_id, node_c_id) = (
+		nodes[0].node.get_our_node_id(),
+		nodes[1].node.get_our_node_id(),
+		nodes[2].node.get_our_node_id(),
+	);
+
+	let chan_ab = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+	let (_, chan_bc) = open_zero_conf_channel(&nodes[1], &nodes[2], None);
+	let amt_msat = 100_000;
+	let intercept_scid = nodes[1].node.get_intercept_scid();
+	let payment_params = PaymentParameters::from_node_id(node_c_id, TEST_FINAL_CLTV)
+		.with_route_hints(vec![RouteHint(vec![RouteHintHop {
+			src_node_id: node_b_id,
+			short_channel_id: intercept_scid,
+			fees: RoutingFees { base_msat: 1000, proportional_millionths: 0 },
+			cltv_expiry_delta: MIN_CLTV_EXPIRY_DELTA,
+			htlc_minimum_msat: None,
+			htlc_maximum_msat: None,
+		}])])
+		.unwrap()
+		.with_bolt11_features(nodes[2].node.bolt11_invoice_features())
+		.unwrap();
+	let route =
+		get_route(&nodes[0], &RouteParameters::from_payment_params_and_value(payment_params, amt_msat))
+			.unwrap();
+	let (preimage, hash, payment_secret) =
+		get_payment_preimage_hash(&nodes[2], Some(amt_msat), None);
+	nodes[0]
+		.node
+		.send_payment_with_route(
+			route,
+			hash,
+			RecipientOnionFields::secret_only(payment_secret, amt_msat),
+			PaymentId(hash.0),
+		)
+		.unwrap();
+	let payment_event = {
+		nodes[0].chain_monitor.added_monitors.lock().unwrap().clear();
+		SendEvent::from_event(nodes[0].node.get_and_clear_pending_msg_events().remove(0))
+	};
+	nodes[1].node.handle_update_add_htlc(node_a_id, &payment_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &payment_event.commitment_msg, false, true);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+
+	let (intercept_id, outbound_amt) = match nodes[1].node.get_and_clear_pending_events()[0] {
+		Event::HTLCIntercepted { intercept_id, expected_outbound_amount_msat, .. } => {
+			(intercept_id, expected_outbound_amount_msat)
+		},
+		_ => panic!("expected HTLCIntercepted"),
+	};
+
+	// Disconnect B and C before forwarding the intercepted HTLC.
+	nodes[1].node.peer_disconnected(node_c_id);
+	nodes[2].node.peer_disconnected(node_b_id);
+
+	nodes[1]
+		.node
+		.forward_intercepted_htlc(intercept_id, &chan_bc, node_c_id, outbound_amt)
+		.unwrap();
+	assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+
+	// ChannelDetails should report the held forward as AwaitingForward.
+	let chan_bc_details = nodes[1]
+		.node
+		.list_channels_with_counterparty(&node_c_id)
+		.into_iter()
+		.find(|c| c.channel_id == chan_bc)
+		.unwrap();
+	assert_eq!(chan_bc_details.pending_outbound_htlcs.len(), 1);
+	assert_eq!(
+		chan_bc_details.pending_outbound_htlcs[0].state,
+		Some(OutboundHTLCStateDetails::AwaitingForward)
+	);
+
+	// Processing forwards while disconnected must hold the HTLC rather than failing it back.
+	nodes[1].node.process_pending_htlc_forwards();
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	match outcome {
+		DisconnectedInterceptOutcome::ReestablishAfterReload => {
+			let node_1_encoded = nodes[1].node.encode();
+			let mon_ab = get_monitor!(nodes[1], chan_ab).encode();
+			let mon_bc = get_monitor!(nodes[1], chan_bc).encode();
+			reload_node!(
+				nodes[1],
+				intercept_cfg,
+				node_1_encoded,
+				&[&mon_ab, &mon_bc],
+				persister,
+				new_chain_monitor,
+				node_1_deserialized
+			);
+
+			// Still held after reload until channel_reestablish runs.
+			nodes[1].node.process_pending_htlc_forwards();
+			assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+			assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+			nodes[0].node.peer_disconnected(node_b_id);
+			reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
+			let mut reconnect_args = ReconnectArgs::new(&nodes[1], &nodes[2]);
+			reconnect_args.send_channel_ready = (true, true);
+			reconnect_nodes(reconnect_args);
+
+			nodes[1].node.process_pending_htlc_forwards();
+			check_added_monitors(&nodes[1], 1);
+			let updates = get_htlc_update_msgs(&nodes[1], &node_c_id);
+			nodes[2].node.handle_update_add_htlc(node_b_id, &updates.update_add_htlcs[0]);
+			do_commitment_signed_dance(&nodes[2], &nodes[1], &updates.commitment_signed, false, false);
+			expect_and_process_pending_htlcs(&nodes[2], false);
+			expect_payment_claimable!(nodes[2], hash, payment_secret, amt_msat, None, node_c_id);
+
+			let path: &[&[_]] = &[&[&nodes[1], &nodes[2]]];
+			do_claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], path, preimage));
+			expect_payment_sent(&nodes[0], preimage, None, true, true);
+		},
+		DisconnectedInterceptOutcome::Timeout => {
+			// Advance past outgoing_cltv_value - HTLC_FAIL_BACK_BUFFER.
+			connect_blocks(&nodes[1], TEST_FINAL_CLTV + MIN_CLTV_EXPIRY_DELTA as u32);
+			let events = nodes[1].node.get_and_clear_pending_events();
+			assert_eq!(events.len(), 1);
+			assert!(matches!(
+				events[0],
+				Event::HTLCHandlingFailed {
+					failure_type: HTLCHandlingFailureType::Forward {
+						node_id: Some(n),
+						channel_id: c,
+					},
+					..
+				} if n == node_c_id && c == chan_bc
+			));
+			nodes[1].node.process_pending_htlc_forwards();
+			check_added_monitors(&nodes[1], 1);
+			let fail_updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
+			nodes[0].node.handle_update_fail_htlc(node_b_id, &fail_updates.update_fail_htlcs[0]);
+			do_commitment_signed_dance(
+				&nodes[0],
+				&nodes[1],
+				&fail_updates.commitment_signed,
+				false,
+				false,
+			);
+			expect_payment_failed_conditions(
+				&nodes[0],
+				hash,
+				false,
+				PaymentFailedConditions::new(),
+			);
+		},
+		DisconnectedInterceptOutcome::ChannelClose => {
+			nodes[1]
+				.node
+				.force_close_broadcasting_latest_txn(&chan_bc, &node_c_id, "test close".to_owned())
+				.unwrap();
+			check_added_monitors(&nodes[1], 1);
+			check_closed_broadcast(&nodes[1], 0, false);
+			let events = nodes[1].node.get_and_clear_pending_events();
+			assert!(events.iter().any(|ev| matches!(
+				ev,
+				Event::HTLCHandlingFailed {
+					failure_type: HTLCHandlingFailureType::Forward {
+						node_id: Some(n),
+						channel_id: c,
+					},
+					..
+				} if *n == node_c_id && *c == chan_bc
+			)));
+			assert!(events.iter().any(|ev| matches!(
+				ev,
+				Event::ChannelClosed { channel_id: c, .. } if *c == chan_bc
+			)));
+			nodes[1].node.process_pending_htlc_forwards();
+			check_added_monitors(&nodes[1], 1);
+			let fail_updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
+			nodes[0].node.handle_update_fail_htlc(node_b_id, &fail_updates.update_fail_htlcs[0]);
+			do_commitment_signed_dance(
+				&nodes[0],
+				&nodes[1],
+				&fail_updates.commitment_signed,
+				false,
+				false,
+			);
+			expect_payment_failed_conditions(
+				&nodes[0],
+				hash,
+				false,
+				PaymentFailedConditions::new(),
+			);
+		},
+	}
+}
+
+#[test]
+fn test_forward_intercepted_htlc_while_disconnected() {
+	do_test_forward_intercepted_htlc_while_disconnected(
+		DisconnectedInterceptOutcome::ReestablishAfterReload,
+	);
+	do_test_forward_intercepted_htlc_while_disconnected(DisconnectedInterceptOutcome::Timeout);
+	do_test_forward_intercepted_htlc_while_disconnected(
+		DisconnectedInterceptOutcome::ChannelClose,
+	);
+}
