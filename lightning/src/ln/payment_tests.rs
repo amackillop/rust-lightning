@@ -6490,14 +6490,18 @@ fn do_test_forward_intercepted_htlc_while_disconnected(outcome: DisconnectedInte
 			let events = nodes[1].node.get_and_clear_pending_events();
 			assert_eq!(events.len(), 1);
 			assert!(matches!(
-				events[0],
+				&events[0],
 				Event::HTLCHandlingFailed {
+					prev_htlcs,
 					failure_type: HTLCHandlingFailureType::Forward {
 						node_id: Some(n),
 						channel_id: c,
 					},
 					..
-				} if n == node_c_id && c == chan_bc
+				} if *n == node_c_id
+					&& *c == chan_bc
+					&& prev_htlcs.len() == 1
+					&& prev_htlcs[0].intercept_id() == Some(intercept_id)
 			));
 			nodes[1].node.process_pending_htlc_forwards();
 			check_added_monitors(&nodes[1], 1);
@@ -6528,12 +6532,16 @@ fn do_test_forward_intercepted_htlc_while_disconnected(outcome: DisconnectedInte
 			assert!(events.iter().any(|ev| matches!(
 				ev,
 				Event::HTLCHandlingFailed {
+					prev_htlcs,
 					failure_type: HTLCHandlingFailureType::Forward {
 						node_id: Some(n),
 						channel_id: c,
 					},
 					..
-				} if *n == node_c_id && *c == chan_bc
+				} if *n == node_c_id
+					&& *c == chan_bc
+					&& prev_htlcs.len() == 1
+					&& prev_htlcs[0].intercept_id() == Some(intercept_id)
 			)));
 			assert!(events.iter().any(|ev| matches!(
 				ev,

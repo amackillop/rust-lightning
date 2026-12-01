@@ -14022,13 +14022,15 @@ where
 		// guarantee to never have sent any signatures to the counterparty, or have processed any
 		// signatures from them.
 		let already_signed =
-			matches!(funding_negotiation, Some(FundingNegotiation::AwaitingSignatures { .. }))
-				&& self
+			matches!(funding_negotiation, Some(FundingNegotiation::AwaitingSignatures { .. })) && {
+				let signing_session = self
 					.context
 					.interactive_tx_signing_session
 					.as_ref()
-					.expect("We have a pending splice awaiting signatures")
-					.has_holder_witnesses();
+					.expect("We have a pending splice awaiting signatures");
+				signing_session.has_holder_witnesses()
+					|| signing_session.has_received_commitment_signed()
+			};
 
 		if !cancel_queued {
 			if let Some(id) = filter_user_splice_id {
