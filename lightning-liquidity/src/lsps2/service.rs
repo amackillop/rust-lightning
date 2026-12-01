@@ -6232,6 +6232,8 @@ mod tests {
 		let skim_2 = htlc_2.expected_outbound_amount_msat - expected_amounts[1].1;
 
 		// TLV round-trip preserves fee_payment_forwards and settled_fee_payment_htlcs.
+		// Verify exact asymmetric per-part amounts in both (H1, H2) and (H2, H1) regen orders.
+		assert_ne!(skim_1, skim_2);
 		let encoded = jit.state.encode();
 		let mut decoded = OutboundJITChannel {
 			state: OutboundJITChannelState::read(&mut Cursor::new(&encoded)).unwrap(),
@@ -6245,6 +6247,18 @@ mod tests {
 		assert_eq!(
 			decoded.htlc_intercepted(htlc_2, |_| true).unwrap(),
 			(false, Some(HTLCInterceptedAction::ForwardFeeHTLC(chan_id, expected_amounts[1].1)))
+		);
+		let mut decoded_rev = OutboundJITChannel {
+			state: OutboundJITChannelState::read(&mut Cursor::new(&encoded)).unwrap(),
+			..jit.clone()
+		};
+		assert_eq!(
+			decoded_rev.htlc_intercepted(htlc_2, |_| true).unwrap(),
+			(false, Some(HTLCInterceptedAction::ForwardFeeHTLC(chan_id, expected_amounts[1].1)))
+		);
+		assert_eq!(
+			decoded_rev.htlc_intercepted(htlc_1, |_| true).unwrap(),
+			(false, Some(HTLCInterceptedAction::ForwardFeeHTLC(chan_id, expected_amounts[0].1)))
 		);
 
 		decoded.set_funding_tx(Transaction {
@@ -6613,20 +6627,23 @@ mod tests {
 		)
 		.unwrap();
 
-		// Reload handler from KVStore and re-drive regenerated HTLCIntercepted events.
+		// Reload handler from KVStore and re-drive regenerated HTLCIntercepted events in reverse
+		// order (m2 then m1) to confirm asymmetric per-part skim amounts are preserved.
 		let restarted_inner = load_handler();
 		let restarted = LSPS2ServiceHandlerSync::from_inner(&restarted_inner);
-		restarted.htlc_intercepted(scid_1, m1, mout_1, ph_b, min_1).unwrap();
 		restarted.htlc_intercepted(scid_1, m2, mout_2, ph_b, min_2).unwrap();
+		restarted.htlc_intercepted(scid_1, m1, mout_1, ph_b, min_1).unwrap();
 		assert!(!nodes[0].node.is_intercepted_htlc_pending(m1));
 		assert!(!nodes[0].node.is_intercepted_htlc_pending(m2));
 		assert!(nodes[0].node.is_intercepted_htlc_pending(q1));
 
-		// Forward both parts to client and claim.
+		// Forward both parts to client and verify exact per-HTLC skimmed amounts.
 		nodes[0].node.process_pending_htlc_forwards();
 		check_added_monitors(&nodes[0], 1);
 		let fwd_ev = SendEvent::from_node(&nodes[0]);
 		assert_eq!(fwd_ev.msgs.len(), 2);
+		assert_eq!(fwd_ev.msgs[0].amount_msat, expected_forwards[1].1);
+		assert_eq!(fwd_ev.msgs[1].amount_msat, expected_forwards[0].1);
 		for msg in &fwd_ev.msgs {
 			nodes[1].node.handle_update_add_htlc(service_node_id, msg);
 		}
