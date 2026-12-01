@@ -143,6 +143,9 @@ pub enum OutboundHTLCStateDetails {
 	/// unilaterally close the channel due to a timeout with an uncooperative remote node.
 	Committed,
 	/// The HTLC has been fulfilled successfully by the remote with a preimage in update_fulfill_htlc,
+	/// and we are awaiting their commitment_signed to remove it from our commitment transaction.
+	AwaitingCommitmentToRemoveSuccess,
+	/// The HTLC has been fulfilled successfully by the remote with a preimage in update_fulfill_htlc,
 	/// and we removed the HTLC from our commitment transaction by receiving commitment_signed and
 	/// returning revoke_and_ack. We are awaiting the appropriate revoke_and_ack's from the remote
 	/// for the removal from its commitment transaction.
@@ -171,6 +174,7 @@ impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCStateDetails,
 	(4, AwaitingRemoteRevokeToRemoveSuccess) => {},
 	(6, AwaitingRemoteRevokeToRemoveFailure) => {},
 	(7, AwaitingForward) => {},
+	(253, AwaitingCommitmentToRemoveSuccess) => {},
 );
 
 /// Exposes details around pending outbound HTLCs.
@@ -1040,6 +1044,15 @@ mod tests {
 					cltv_expiry: 130,
 					payment_hash: PaymentHash([5; 32]),
 					state: Some(OutboundHTLCStateDetails::AwaitingForward),
+					skimmed_fee_msat: None,
+					is_dust: false,
+				},
+				OutboundHTLCDetails {
+					htlc_id: Some(82),
+					amount_msat: 7000,
+					cltv_expiry: 131,
+					payment_hash: PaymentHash([6; 32]),
+					state: Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess),
 					skimmed_fee_msat: None,
 					is_dust: false,
 				},

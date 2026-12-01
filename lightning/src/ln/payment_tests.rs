@@ -6570,3 +6570,40 @@ fn test_forward_intercepted_htlc_while_disconnected() {
 		DisconnectedInterceptOutcome::ChannelClose,
 	);
 }
+
+#[test]
+fn test_outbound_htlc_awaiting_commitment_to_remove_success() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_0_id = nodes[0].node.get_our_node_id();
+	let node_1_id = nodes[1].node.get_our_node_id();
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	let (preimage, hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], 100_000);
+	assert_eq!(
+		nodes[0].node.list_channels()[0].pending_outbound_htlcs[0].state,
+		Some(OutboundHTLCStateDetails::Committed)
+	);
+
+	nodes[1].node.claim_funds(preimage);
+	check_added_monitors(&nodes[1], 1);
+	expect_payment_claimed!(nodes[1], hash, 100_000);
+	let updates = get_htlc_update_msgs(&nodes[1], &node_0_id);
+
+	// Deliver update_fulfill_htlc without commitment_signed yet.
+	nodes[0].node.handle_update_fulfill_htlc(node_1_id, updates.update_fulfill_htlcs[0].clone());
+	expect_payment_sent(&nodes[0], preimage, None, false, false);
+	assert_eq!(
+		nodes[0].node.list_channels()[0].pending_outbound_htlcs[0].state,
+		Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess)
+	);
+
+	// Finish the commitment dance and confirm the HTLC clears.
+	do_commitment_signed_dance(&nodes[0], &nodes[1], &updates.commitment_signed, false, false);
+	assert!(nodes[0].node.list_channels()[0].pending_outbound_htlcs.is_empty());
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	assert!(matches!(events[0], Event::PaymentPathSuccessful { .. }));
+}

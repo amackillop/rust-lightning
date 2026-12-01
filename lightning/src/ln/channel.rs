@@ -465,9 +465,12 @@ impl From<&OutboundHTLCState> for OutboundHTLCStateDetails {
 				OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd
 			},
 			OutboundHTLCState::Committed => OutboundHTLCStateDetails::Committed,
-			// RemoteRemoved states are ignored as the state is transient and the remote has not committed to
-			// the state yet.
-			OutboundHTLCState::RemoteRemoved(_) => OutboundHTLCStateDetails::Committed,
+			OutboundHTLCState::RemoteRemoved(OutboundHTLCOutcome::Success { .. }) => {
+				OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess
+			},
+			OutboundHTLCState::RemoteRemoved(OutboundHTLCOutcome::Failure(_)) => {
+				OutboundHTLCStateDetails::Committed
+			},
 			OutboundHTLCState::AwaitingRemoteRevokeToRemove(OutboundHTLCOutcome::Success {
 				..
 			}) => OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess,
