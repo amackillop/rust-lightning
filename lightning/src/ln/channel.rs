@@ -14619,11 +14619,25 @@ where
 		Ok(new_funding)
 	}
 
+	fn map_ack_validation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
+		let splice_funding_failed = if matches!(err, ChannelError::Abort(_)) {
+			let (splice_funding_failed, splice_funding_negotiated) =
+				self.reset_pending_splice_state();
+			debug_assert!(splice_funding_negotiated.is_none());
+			splice_funding_failed
+		} else {
+			None
+		};
+		InteractiveTxMsgError::new(err, splice_funding_failed)
+	}
+
 	pub(crate) fn tx_ack_rbf<ES: EntropySource, L: Logger>(
 		&mut self, msg: &msgs::TxAckRbf, entropy_source: &ES, holder_node_id: &PublicKey,
 		min_funding_satoshis: u64, logger: &L,
-	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
-		let rbf_funding = self.validate_tx_ack_rbf(msg, min_funding_satoshis)?;
+	) -> Result<Option<InteractiveTxMessageSend>, InteractiveTxMsgError> {
+		let rbf_funding = self
+			.validate_tx_ack_rbf(msg, min_funding_satoshis)
+			.map_err(|err| self.map_ack_validation_err(err))?;
 
 		log_info!(
 			logger,
@@ -14655,8 +14669,10 @@ where
 	pub(crate) fn splice_ack<ES: EntropySource, L: Logger>(
 		&mut self, msg: &msgs::SpliceAck, entropy_source: &ES, holder_node_id: &PublicKey,
 		min_funding_satoshis: u64, logger: &L,
-	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
-		let splice_funding = self.validate_splice_ack(msg, min_funding_satoshis)?;
+	) -> Result<Option<InteractiveTxMessageSend>, InteractiveTxMsgError> {
+		let splice_funding = self
+			.validate_splice_ack(msg, min_funding_satoshis)
+			.map_err(|err| self.map_ack_validation_err(err))?;
 
 		log_info!(
 			logger,

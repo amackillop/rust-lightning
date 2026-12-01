@@ -1880,7 +1880,7 @@ fn test_min_funding_satoshis_rejects_splice_ack_with_negative_counterparty_contr
 
 	let added_value = Amount::from_sat(10_000);
 	provide_utxo_reserves(&nodes, 1, Amount::from_sat(100_000));
-	let _node_0_contribution = initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let node_0_contribution = initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
 
 	let stfu_init = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
 	nodes[1].node.handle_stfu(node_id_0, &stfu_init);
@@ -1902,6 +1902,18 @@ fn test_min_funding_satoshis_rejects_splice_ack_with_negative_counterparty_contr
 	assert!(splice_ack.funding_contribution_satoshis < 0);
 	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
 	assert_min_funding_error(&nodes[0], node_id_1, min_funding_satoshis);
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(
+		events[..],
+		[
+			Event::DiscardFunding { .. },
+			Event::SpliceNegotiationFailed {
+				reason: NegotiationFailureReason::NegotiationError { .. },
+				contribution: Some(ref failed),
+				..
+			},
+		] if failed.contribution() == &node_0_contribution
+	));
 }
 
 #[test]
@@ -1977,7 +1989,10 @@ fn test_min_funding_satoshis_rejects_tx_ack_rbf_with_negative_counterparty_contr
 	let rbf_feerate = funding_template_0.min_rbf_feerate().unwrap();
 	let node_0_contribution =
 		funding_template_0.with_prior_contribution(rbf_feerate, FeeRate::MAX).build().unwrap();
-	nodes[0].node.funding_contributed(&channel_id, &node_id_1, node_0_contribution, None).unwrap();
+	nodes[0]
+		.node
+		.funding_contributed(&channel_id, &node_id_1, node_0_contribution.clone(), None)
+		.unwrap();
 
 	let stfu_init = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
 	nodes[1].node.handle_stfu(node_id_0, &stfu_init);
@@ -2001,6 +2016,15 @@ fn test_min_funding_satoshis_rejects_tx_ack_rbf_with_negative_counterparty_contr
 	assert!(tx_ack_rbf.funding_output_contribution.unwrap() < 0);
 	nodes[0].node.handle_tx_ack_rbf(node_id_1, &tx_ack_rbf);
 	assert_min_funding_error(&nodes[0], node_id_1, min_funding_satoshis);
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(
+		events[..],
+		[Event::SpliceNegotiationFailed {
+			reason: NegotiationFailureReason::NegotiationError { .. },
+			contribution: Some(ref failed),
+			..
+		}] if failed.contribution() == &node_0_contribution
+	));
 }
 
 #[test]
@@ -18591,4 +18615,99 @@ fn test_cancel_funding_contributed_for_unsigned_round_while_disconnected() {
 	assert_eq!(client.node.list_channels().len(), 1);
 	assert!(lsp.node.list_channels()[0].splice_details.is_none());
 	assert!(client.node.list_channels()[0].splice_details.is_none());
+}
+
+#[test]
+fn test_malformed_splice_ack_resets_pending_splice_and_emits_failed() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value);
+
+	let contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let splice_id = contribution.user_splice_id().unwrap();
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let mut splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+	splice_ack.funding_contribution_satoshis = -10_000_000;
+
+	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+	let _tx_abort = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(
+		events[..],
+		[
+			Event::DiscardFunding { .. },
+			Event::SpliceNegotiationFailed {
+				channel_id: ev_chan_id,
+				reason: NegotiationFailureReason::NegotiationError { .. },
+				contribution: Some(ref failed),
+				..
+			},
+		] if ev_chan_id == channel_id
+			&& failed.contribution() == &contribution
+			&& failed.contribution().user_splice_id() == Some(splice_id)
+	));
+	assert!(nodes[0].node.list_channels()[0].splice_details.is_none());
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+}
+
+#[test]
+fn test_malformed_tx_ack_rbf_resets_pending_splice_and_emits_failed() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 4, added_value);
+
+	let initial_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (_splice_tx, _) =
+		splice_channel(&nodes[0], &nodes[1], channel_id, initial_contribution);
+
+	let template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	let rbf_feerate = template.min_rbf_feerate().unwrap();
+	let rbf_contribution = do_initiate_rbf_splice_in(&nodes[0], &nodes[1], channel_id, rbf_feerate);
+	let rbf_splice_id = rbf_contribution.user_splice_id().unwrap();
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let tx_init_rbf = get_event_msg!(nodes[0], MessageSendEvent::SendTxInitRbf, node_id_1);
+	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
+	let mut tx_ack_rbf = get_event_msg!(nodes[1], MessageSendEvent::SendTxAckRbf, node_id_0);
+	tx_ack_rbf.funding_output_contribution = Some(-10_000_000);
+
+	nodes[0].node.handle_tx_ack_rbf(node_id_1, &tx_ack_rbf);
+	let _tx_abort = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(
+		events[..],
+		[Event::SpliceNegotiationFailed {
+			channel_id: ev_chan_id,
+			reason: NegotiationFailureReason::NegotiationError { .. },
+			contribution: Some(ref failed),
+			..
+		}] if ev_chan_id == channel_id
+			&& failed.contribution() == &rbf_contribution
+			&& failed.contribution().user_splice_id() == Some(rbf_splice_id)
+	));
+	let details = nodes[0].node.list_channels()[0].splice_details.clone().unwrap();
+	assert_eq!(details.candidates.len(), 1);
 }
