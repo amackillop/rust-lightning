@@ -26,9 +26,9 @@ use crate::ln::channel::{
 };
 use crate::ln::channel_state::{ChannelDetails, OutboundHTLCStateDetails};
 use crate::ln::channelmanager::{
-	Bolt11InvoiceParameters, HTLCForwardInfo, InterceptId, OptionalBolt11PaymentParams, PaymentId,
-	PendingAddHTLCInfo, PendingHTLCRouting, RecentPaymentDetails, BREAKDOWN_TIMEOUT,
-	MIN_CLTV_EXPIRY_DELTA, MPP_TIMEOUT_TICKS,
+	Bolt11InvoiceParameters, HTLCForwardInfo, InterceptId, InterceptedHTLCFailureReason,
+	OptionalBolt11PaymentParams, PaymentId, PendingAddHTLCInfo, PendingHTLCRouting,
+	RecentPaymentDetails, BREAKDOWN_TIMEOUT, MIN_CLTV_EXPIRY_DELTA, MPP_TIMEOUT_TICKS,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
@@ -2316,6 +2316,7 @@ fn abandoned_payment_fulfilled_preserves_fee_paid_msat() {
 enum InterceptTest {
 	Forward,
 	Fail,
+	FailTemporary,
 	FailDownstream,
 	Timeout,
 }
@@ -2535,6 +2536,7 @@ fn intercepted_payment() {
 	// payment or (b) fail the payment.
 	do_test_intercepted_payment(InterceptTest::Forward);
 	do_test_intercepted_payment(InterceptTest::Fail);
+	do_test_intercepted_payment(InterceptTest::FailTemporary);
 	// Make sure that a forward of an intercepted payment that fails downstream names the HTLC.
 	do_test_intercepted_payment(InterceptTest::FailDownstream);
 	// Make sure that intercepted payments will be automatically failed back if too many blocks pass.
@@ -2630,9 +2632,20 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 	);
 	assert_eq!(unknown_chan_id_err, Err(APIError::ChannelUnavailable { err }));
 
-	if test == InterceptTest::Fail {
-		// Ensure we can fail the intercepted payment back.
-		nodes[1].node.fail_intercepted_htlc(intercept_id).unwrap();
+	if test == InterceptTest::Fail || test == InterceptTest::FailTemporary {
+		// Ensure we can fail the intercepted payment back with either UnknownNextPeer or
+		// TemporaryChannelFailure.
+		if test == InterceptTest::FailTemporary {
+			nodes[1]
+				.node
+				.fail_intercepted_htlc_with_reason(
+					intercept_id,
+					InterceptedHTLCFailureReason::TemporaryChannelFailure,
+				)
+				.unwrap();
+		} else {
+			nodes[1].node.fail_intercepted_htlc(intercept_id).unwrap();
+		}
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
 		let fail =
 			HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
@@ -2648,10 +2661,17 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		let commitment = &update_fail.commitment_signed;
 		do_commitment_signed_dance(&nodes[0], &nodes[1], commitment, false, false);
 
-		// Ensure the payment fails with the expected error.
+		// Ensure the payment fails with the expected BOLT 4 wire code and data.
+		let (expected_reason, expected_code, expected_data): (_, u16, &[u8]) =
+			if test == InterceptTest::FailTemporary {
+				(LocalHTLCFailureReason::TemporaryChannelFailure, 0x1007, &[0, 0])
+			} else {
+				(LocalHTLCFailureReason::UnknownNextPeer, 0x400a, &[])
+			};
+		assert_eq!(expected_reason.failure_code(), expected_code);
 		let fail_conditions = PaymentFailedConditions::new()
 			.blamed_scid(intercept_scid)
-			.expected_htlc_error_data(LocalHTLCFailureReason::UnknownNextPeer, &[]);
+			.expected_htlc_error_data(expected_reason, expected_data);
 		expect_payment_failed_conditions(&nodes[0], hash, false, fail_conditions);
 	} else if test == InterceptTest::Forward || test == InterceptTest::FailDownstream {
 		// Check that we'll fail as expected when sending to a channel that isn't in `ChannelReady` yet.
