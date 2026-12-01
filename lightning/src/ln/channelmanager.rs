@@ -5313,6 +5313,60 @@ impl<
 		result
 	}
 
+	/// Returns whether a splice request tagged with `user_splice_id` on `channel_id` is still live
+	/// in the channel or has an undelivered [`Event::ChannelReady`] or
+	/// [`Event::SpliceNegotiationFailed`] queued for it.
+	///
+	/// An integrator can call this at startup to reconcile persisted splice bindings against LDK
+	/// without losing track of a splice whose lock or failure event has not yet been handled.
+	///
+	/// [`Event::ChannelReady`]: events::Event::ChannelReady
+	/// [`Event::SpliceNegotiationFailed`]: events::Event::SpliceNegotiationFailed
+	pub fn splice_request_pending(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, user_splice_id: u128,
+	) -> bool {
+		{
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			if let Some(peer_state_mutex) = per_peer_state.get(counterparty_node_id) {
+				let peer_state = peer_state_mutex.lock().unwrap();
+				if peer_state
+					.channel_by_id
+					.get(channel_id)
+					.and_then(|chan| chan.as_funded())
+					.is_some_and(|chan| chan.has_splice_request(user_splice_id))
+				{
+					return true;
+				}
+			}
+		}
+
+		// Checked after live channel state so a transition from live to queued cannot be missed.
+		let pending_events = self.pending_events.lock().unwrap();
+		pending_events.iter().any(|(event, _)| match event {
+			events::Event::ChannelReady {
+				channel_id: ev_chan_id,
+				counterparty_node_id: ev_peer,
+				user_splice_id: Some(id),
+				..
+			} => {
+				ev_chan_id == channel_id
+					&& ev_peer == counterparty_node_id
+					&& *id == user_splice_id
+			},
+			events::Event::SpliceNegotiationFailed {
+				channel_id: ev_chan_id,
+				counterparty_node_id: ev_peer,
+				contribution: Some(failed),
+				..
+			} => {
+				ev_chan_id == channel_id
+					&& ev_peer == counterparty_node_id
+					&& failed.contribution().user_splice_id() == Some(user_splice_id)
+			},
+			_ => false,
+		})
+	}
+
 	fn forward_needs_intercept_to_known_chan(
 		&self, prev_chan_public: bool, outbound_chan: &FundedChannel<SP>,
 	) -> bool {

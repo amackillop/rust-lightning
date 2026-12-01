@@ -18163,3 +18163,220 @@ fn test_default_splice_min_depth_on_zero_conf_channel() {
 		node.chain_source.remove_watched_by_txid(prev_funding_txid);
 	}
 }
+
+#[test]
+fn test_splice_request_pending_tracks_all_stages_and_foreign_lock_on_top() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let new_chain_monitor;
+	let node_0_reload;
+	let mut zero_conf_splice = test_default_channel_config();
+	zero_conf_splice.channel_config.inbound_splice_min_depth = 0;
+	zero_conf_splice.channel_config.outbound_splice_min_depth = 0;
+	let node_chanmgrs = create_node_chanmgrs(
+		2,
+		&node_cfgs,
+		&[Some(zero_conf_splice.clone()), Some(zero_conf_splice.clone())],
+	);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, init_funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let init_funding_txid = init_funding_tx.compute_txid();
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value);
+
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, 0xaaaa_bbbb_cccc_dddd));
+
+	// Stage 1: queued in `quiescent_action` awaiting `stfu`.
+	let contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let splice_id_a = contribution.user_splice_id().expect("helper tags contribution");
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a + 1));
+	assert!(!nodes[0].node.splice_request_pending(&ChannelId([9; 32]), &node_id_1, splice_id_a));
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_0, splice_id_a));
+
+	// Stage 2: quiescence reached, interactive tx construction (`negotiation_contribution`).
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+	let new_funding_script = crate::ln::chan_utils::make_funding_redeemscript(
+		&splice_init.funding_pubkey,
+		&splice_ack.funding_pubkey,
+	)
+	.to_p2wsh();
+	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+
+	// Stage 3a: tx construction complete (`AwaitingSignatures`, before signing).
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		contribution,
+		new_funding_script,
+	);
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+
+	// Stage 4 -> 5: 0-conf splice signs and locks immediately; leave `ChannelReady(A)` queued!
+	let (splice_tx_a, splice_locked_opt) = sign_interactive_funding_tx(
+		SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]).zero_conf(),
+	);
+	let (splice_locked_0, _) = splice_locked_opt.expect("0-conf splice sends splice_locked");
+	nodes[1].node.handle_splice_locked(node_id_0, &splice_locked_0);
+	let splice_locked_1 = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceLocked, node_id_0);
+	nodes[0].node.handle_splice_locked(node_id_1, &splice_locked_1);
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
+	nodes[1].node.get_and_clear_pending_events();
+	mine_transaction(&nodes[0], &splice_tx_a);
+	mine_transaction(&nodes[1], &splice_tx_a);
+	nodes[0].tx_broadcaster.txn_broadcast();
+	nodes[1].tx_broadcaster.txn_broadcast();
+
+	// `ChannelReady(A)` is queued on node 0 while live splice state is empty.
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+
+	// A foreign splice (from node 1) locks on top before node 0 drains `ChannelReady(A)`.
+	let foreign_contribution = do_initiate_splice_in(&nodes[1], &nodes[0], channel_id, added_value);
+	let (_, foreign_locked_1) = {
+		let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+		nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+		let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+		nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+		let init = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceInit, node_id_0);
+		nodes[0].node.handle_splice_init(node_id_1, &init);
+		let ack = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceAck, node_id_1);
+		let script = crate::ln::chan_utils::make_funding_redeemscript(
+			&init.funding_pubkey,
+			&ack.funding_pubkey,
+		)
+		.to_p2wsh();
+		nodes[1].node.handle_splice_ack(node_id_0, &ack);
+		complete_interactive_funding_negotiation(
+			&nodes[1],
+			&nodes[0],
+			channel_id,
+			foreign_contribution,
+			script,
+		);
+		sign_interactive_funding_tx(
+			SignInteractiveFundingTxArgs::new(&nodes[1], &nodes[0]).zero_conf(),
+		)
+	};
+	let (foreign_locked_1, _) = foreign_locked_1.expect("0-conf foreign splice sends splice_locked");
+	nodes[0].node.handle_splice_locked(node_id_1, &foreign_locked_1);
+	let foreign_locked_0 = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceLocked, node_id_1);
+	nodes[1].node.handle_splice_locked(node_id_0, &foreign_locked_0);
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
+	nodes[1].node.get_and_clear_pending_events();
+
+	// Reload node 0 with `ChannelReady(A)` still queued behind the foreign lock (Residual R).
+	let node_0_ser = nodes[0].node.encode();
+	let monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+	nodes[1].node.peer_disconnected(node_id_0);
+	reload_node!(
+		nodes[0],
+		zero_conf_splice,
+		&node_0_ser,
+		&[&monitor_0[..]],
+		persister,
+		new_chain_monitor,
+		node_0_reload
+	);
+
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(events.iter().any(|ev| matches!(
+		ev,
+		Event::ChannelReady { user_splice_id: Some(id), .. } if *id == splice_id_a
+	)));
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id_a));
+	for node in [&nodes[0], &nodes[1]] {
+		node.chain_source.remove_watched_by_txid(init_funding_txid);
+		node.chain_source.remove_watched_by_txid(splice_tx_a.compute_txid());
+	}
+}
+
+#[test]
+fn test_splice_request_pending_tracks_queued_failure_event_across_reload() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let new_chain_monitor;
+	let node_0_reload;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value);
+
+	let contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let splice_id = contribution.user_splice_id().expect("helper tags contribution");
+	let _stfu = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+
+	nodes[0].node.cancel_funding_contributed(&channel_id, &node_id_1).unwrap();
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+
+	let node_0_ser = nodes[0].node.encode();
+	let monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+	nodes[1].node.peer_disconnected(node_id_0);
+	reload_node!(
+		nodes[0],
+		test_default_channel_config(),
+		&node_0_ser,
+		&[&monitor_0[..]],
+		persister,
+		new_chain_monitor,
+		node_0_reload
+	);
+
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(events.iter().any(|ev| matches!(
+		ev,
+		Event::SpliceNegotiationFailed { contribution: Some(failed), .. }
+			if failed.contribution().user_splice_id() == Some(splice_id)
+	)));
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+}
+
+#[test]
+fn test_splice_request_pending_tracks_negotiated_candidate() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value);
+
+	let contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let splice_id = contribution.user_splice_id().expect("helper tags contribution");
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+
+	// Candidate is negotiated (`SpliceNegotiated` already drained by `splice_channel`), not yet locked.
+	assert!(nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id + 1));
+
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	assert!(!nodes[0].node.splice_request_pending(&channel_id, &node_id_1, splice_id));
+}

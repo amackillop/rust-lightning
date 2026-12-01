@@ -7671,6 +7671,21 @@ where
 		)
 	}
 
+	/// Returns whether any live splice state on this channel carries `user_splice_id`.
+	pub(super) fn has_splice_request(&self, user_splice_id: u128) -> bool {
+		let matches_id = |c: &FundingContribution| c.user_splice_id() == Some(user_splice_id);
+		if self.queued_funding_contribution().is_some_and(matches_id) {
+			return true;
+		}
+		self.pending_splice.as_ref().is_some_and(|pending_splice| {
+			pending_splice.negotiation_contribution.as_ref().is_some_and(matches_id)
+				|| pending_splice
+					.negotiated_candidates
+					.iter()
+					.any(|candidate| candidate.contribution.as_ref().is_some_and(matches_id))
+		})
+	}
+
 	/// Returns details about any pending splice attempts for inclusion in
 	/// [`crate::ln::channel_state::ChannelDetails`].
 	pub fn pending_splice_details(&self, best_block_height: u32) -> Option<SpliceDetails> {
