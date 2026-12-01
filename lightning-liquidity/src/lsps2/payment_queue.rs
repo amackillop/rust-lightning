@@ -69,10 +69,16 @@ impl PaymentQueue {
 		position.map(|position| self.payments.remove(position))
 	}
 
-	/// The total expected outbound amount of the payment [`Self::pop_greater_than_msat`] would pop.
-	pub(crate) fn peek_greater_than_msat(&self, amount_msat: u64) -> Option<u64> {
-		let position = self.position_greater_than_msat(amount_msat)?;
-		Some(Self::payment_status(&self.payments[position]).0)
+	/// The total expected outbound amount of the first queued payment meeting `amount_msat` whose
+	/// HTLCs all satisfy `is_pending`.
+	pub(crate) fn peek_complete_pending_msat(
+		&self, amount_msat: u64, mut is_pending: impl FnMut(InterceptId) -> bool,
+	) -> Option<u64> {
+		self.payments.iter().find_map(|entry| {
+			let total = Self::payment_status(entry).0;
+			(total >= amount_msat && entry.htlcs.iter().all(|h| is_pending(h.intercept_id)))
+				.then_some(total)
+		})
 	}
 
 	fn position_greater_than_msat(&self, amount_msat: u64) -> Option<usize> {

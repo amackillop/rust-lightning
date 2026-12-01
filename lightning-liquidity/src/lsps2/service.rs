@@ -963,8 +963,11 @@ impl_writeable_tlv_based!(OutboundJITChannel, {
 });
 
 impl OutboundJITChannel {
-	/// The buy's [`BuyAwaitingChannel`] view while it awaits its channel.
-	fn awaiting_channel(&self, intercept_scid: u64) -> Option<BuyAwaitingChannel> {
+	/// The buy's [`BuyAwaitingChannel`] view while it awaits its channel and still holds a
+	/// complete payment whose HTLCs satisfy `is_pending`.
+	fn awaiting_channel(
+		&self, intercept_scid: u64, is_pending: impl FnMut(InterceptId) -> bool,
+	) -> Option<BuyAwaitingChannel> {
 		let OutboundJITChannelState::PendingChannelOpen {
 			payment_queue,
 			opening_fee_msat,
@@ -974,9 +977,10 @@ impl OutboundJITChannel {
 		else {
 			return None;
 		};
-		// Listed only while its channel, once ready, would find a payment to forward.
+		// Listed only while its channel, once ready, would find a complete live payment to forward.
 		let required_payment_size_msat = self.payment_size_msat.unwrap_or(*opening_fee_msat);
-		let forwardable_msat = payment_queue.peek_greater_than_msat(required_payment_size_msat)?;
+		let forwardable_msat =
+			payment_queue.peek_complete_pending_msat(required_payment_size_msat, is_pending)?;
 		// Recomputed as on interception, from the payment that would be forwarded, for state that
 		// did not record it.
 		let amt_to_forward_msat = amt_to_forward_msat.unwrap_or_else(|| {
@@ -2718,6 +2722,7 @@ where
 	pub fn buys_awaiting_channel(
 		&self, counterparty_node_id: &PublicKey,
 	) -> Vec<BuyAwaitingChannel> {
+		let channel_manager = self.channel_manager.get_cm();
 		let outer_state_lock = self.per_peer_state.read().unwrap();
 		let Some(inner_state_lock) = outer_state_lock.get(counterparty_node_id) else {
 			return Vec::new();
@@ -2726,7 +2731,11 @@ where
 		peer_state
 			.outbound_channels_by_intercept_scid
 			.iter()
-			.filter_map(|(intercept_scid, entry)| entry.awaiting_channel(*intercept_scid))
+			.filter_map(|(intercept_scid, entry)| {
+				entry.awaiting_channel(*intercept_scid, |id| {
+					channel_manager.is_intercepted_htlc_pending(id)
+				})
+			})
 			.collect()
 	}
 
@@ -2740,6 +2749,7 @@ where
 	/// [`Event::HTLCIntercepted`]: lightning::events::Event::HTLCIntercepted
 	/// [`Event::HTLCHandlingFailed`]: lightning::events::Event::HTLCHandlingFailed
 	pub fn counterparty_awaiting_channel(&self, intercept_scid: u64) -> Option<PublicKey> {
+		let channel_manager = self.channel_manager.get_cm();
 		let counterparty_node_id =
 			*self.peer_by_intercept_scid.read().unwrap().get(&intercept_scid)?;
 		let outer_state_lock = self.per_peer_state.read().unwrap();
@@ -2747,7 +2757,7 @@ where
 		let awaiting = peer_state
 			.outbound_channels_by_intercept_scid
 			.get(&intercept_scid)?
-			.awaiting_channel(intercept_scid)
+			.awaiting_channel(intercept_scid, |id| channel_manager.is_intercepted_htlc_pending(id))
 			.is_some();
 		awaiting.then_some(counterparty_node_id)
 	}
@@ -2765,9 +2775,8 @@ where
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
 		user_splice_id: u128,
 	) -> Result<(), LSPS2ServiceError> {
-		let channel = self
-			.channel_manager
-			.get_cm()
+		let channel_manager = self.channel_manager.get_cm();
+		let channel = channel_manager
 			.list_channels_with_counterparty(counterparty_node_id)
 			.into_iter()
 			.find(|channel| channel.channel_id == *channel_id && channel.is_channel_ready)
@@ -2833,6 +2842,18 @@ where
 				return Err(LSPS2ServiceError::InvalidState(
 					"Cannot serve a client_trusts_lsp buy with a splice".to_string(),
 				));
+			}
+			if matches!(jit_channel.state, OutboundJITChannelState::PendingChannelOpen { .. })
+				&& jit_channel
+					.awaiting_channel(intercept_scid, |id| {
+						channel_manager.is_intercepted_htlc_pending(id)
+					})
+					.is_none()
+			{
+				return Err(LSPS2ServiceError::InvalidState(format!(
+					"Buy {} has no complete pending intercepted payment in ChannelManager",
+					user_channel_id
+				)));
 			}
 			jit_channel.splice_initiated(*channel_id, user_splice_id).map_err(|e| {
 				LSPS2ServiceError::InvalidState(format!("Unable to bind buy to splice: {}", e.err))
@@ -5017,7 +5038,7 @@ mod tests {
 			amt_to_forward_msat: None,
 			opening_channel_id: None,
 		};
-		let awaiting = entry.awaiting_channel(45).unwrap();
+		let awaiting = entry.awaiting_channel(45, |_| true).unwrap();
 		assert_eq!(awaiting.amt_to_forward_msat, 40_000_000);
 	}
 
@@ -5056,7 +5077,7 @@ mod tests {
 			amt_to_forward_msat: None,
 			opening_channel_id: None,
 		};
-		let awaiting = entry.awaiting_channel(45).unwrap();
+		let awaiting = entry.awaiting_channel(45, |_| true).unwrap();
 		assert_eq!(awaiting.amt_to_forward_msat, 90_000_000);
 		assert_eq!(awaiting.opening_fee_msat, 10_000_000);
 	}
@@ -5079,15 +5100,20 @@ mod tests {
 			amt_to_forward_msat: Some(90_000_000),
 			opening_channel_id: None,
 		};
-		assert!(entry.awaiting_channel(intercept_scid).is_some());
+		assert!(entry.awaiting_channel(intercept_scid, |_| true).is_some());
+		// Even before HTLCHandlingFailed prunes part 2, an expired part hides the buy.
+		assert_eq!(
+			entry.awaiting_channel(intercept_scid, |id| id != InterceptId([2; 32])),
+			None
+		);
 
 		// LDK failed a part back as it neared its expiry.
 		assert!(entry.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([2; 32])));
-		assert_eq!(entry.awaiting_channel(intercept_scid), None);
+		assert_eq!(entry.awaiting_channel(intercept_scid, |_| true), None);
 
 		// The payer's retry of the part makes the payment whole again.
 		assert!(entry.htlc_intercepted(part(3, 40_000_000), |_| true).unwrap().1.is_none());
-		assert!(entry.awaiting_channel(intercept_scid).is_some());
+		assert!(entry.awaiting_channel(intercept_scid, |_| true).is_some());
 	}
 
 	#[test]
@@ -5109,11 +5135,11 @@ mod tests {
 				opening_channel_id: None,
 			};
 			// Below the fee, so channel_ready would have nothing to forward.
-			assert_eq!(entry.awaiting_channel(intercept_scid), None);
+			assert_eq!(entry.awaiting_channel(intercept_scid, |_| true), None);
 
 			// A smaller retry than the payment the buy was opened for still pays the fee.
 			assert!(entry.htlc_intercepted(htlc(2, 80_000_000), |_| true).unwrap().1.is_none());
-			let awaiting = entry.awaiting_channel(intercept_scid).unwrap();
+			let awaiting = entry.awaiting_channel(intercept_scid, |_| true).unwrap();
 			assert_eq!(awaiting.amt_to_forward_msat, amt_to_forward_msat.unwrap_or(70_000_000));
 		}
 	}
@@ -5728,12 +5754,15 @@ mod tests {
 			jit.htlc_intercepted(htlc_1, |_| true).unwrap().1,
 			Some(HTLCInterceptedAction::OpenChannel(_))
 		));
-		assert!(jit.awaiting_channel(77).is_some());
+		assert!(jit.awaiting_channel(77, |_| true).is_some());
 
 		let chan_id = ChannelId([9; 32]);
 		let splice_id = 0xDEAD_BEEF_u128;
 		jit.splice_initiated(chan_id, splice_id).unwrap();
-		assert!(jit.awaiting_channel(77).is_none(), "PendingSplice must not be listed as awaiting");
+		assert!(
+			jit.awaiting_channel(77, |_| true).is_none(),
+			"PendingSplice must not be listed as awaiting"
+		);
 		assert_eq!(jit.state.associated_channel_id(), Some(chan_id));
 
 		// Additional HTLCs queue while PendingSplice; retain_htlcs drops matching parts.
@@ -6870,7 +6899,7 @@ mod tests {
 			reverted.state.reconcile_pending_splice(|_| true, |_, _| false),
 			ReconcilePendingSpliceAction::RevertedToPendingChannelOpen
 		);
-		assert!(reverted.awaiting_channel(700).is_some());
+		assert!(reverted.awaiting_channel(700, |_| true).is_some());
 	}
 
 	#[cfg(all(feature = "std", feature = "time"))]
@@ -7558,5 +7587,169 @@ mod tests {
 			node.chain_source.remove_watched_by_txid(init_funding_txid);
 			node.chain_source.remove_watched_by_txid(splice_tx_a_txid);
 		}
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn test_expired_htlc_before_handling_failed_hides_buy_and_refuses_splice() {
+		use alloc::collections::VecDeque;
+		use lightning::events::Event;
+		use lightning::ln::channelmanager::PaymentId;
+		use lightning::ln::functional_test_utils::*;
+		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler};
+		use lightning::ln::outbound_payment::RecipientOnionFields;
+		use lightning::routing::gossip::RoutingFees;
+		use lightning::routing::router::{
+			PaymentParameters, RouteHint, RouteHintHop, RouteParameters,
+		};
+		use lightning::util::config::HTLCInterceptionFlags;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut service_cfg = test_default_channel_config();
+		service_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+		let mut client_cfg = test_default_channel_config();
+		client_cfg.channel_config.accept_underpaying_htlcs = true;
+		let node_chanmgrs = create_node_chanmgrs(
+			3,
+			&node_cfgs,
+			&[Some(service_cfg), Some(client_cfg), None],
+		);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes_with_value(&nodes, 2, 0, 1_000_000, 0);
+		let (_, _, chan_id, _) =
+			create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 100_000_000);
+		let height_diff = nodes[0].best_block_info().1 - nodes[2].best_block_info().1;
+		if height_diff > 0 {
+			connect_blocks(&nodes[2], height_diff);
+		}
+
+		let service_node_id = nodes[0].node.get_our_node_id();
+		let client_node_id = nodes[1].node.get_our_node_id();
+		let payer_node_id = nodes[2].node.get_our_node_id();
+
+		let send_to_intercept = |intercept_scid: u64, amount_msat: u64| {
+			let (payment_hash, payment_secret, _) = nodes[1]
+				.node
+				.create_inbound_payment(None, 3600, Some(TEST_FINAL_CLTV as u16), None)
+				.unwrap();
+			let route_hint = RouteHint(vec![RouteHintHop {
+				src_node_id: service_node_id,
+				short_channel_id: intercept_scid,
+				fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+				cltv_expiry_delta: 144,
+				htlc_minimum_msat: None,
+				htlc_maximum_msat: None,
+			}]);
+			let payment_params = PaymentParameters::from_node_id(client_node_id, TEST_FINAL_CLTV)
+				.with_route_hints(vec![route_hint])
+				.unwrap()
+				.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+				.unwrap();
+			let route = get_route(
+				&nodes[2],
+				&RouteParameters::from_payment_params_and_value(payment_params, amount_msat),
+			)
+			.unwrap();
+			nodes[2]
+				.node
+				.send_payment_with_route(
+					route,
+					payment_hash,
+					RecipientOnionFields::secret_only(payment_secret, amount_msat),
+					PaymentId(payment_hash.0),
+				)
+				.unwrap();
+			check_added_monitors(&nodes[2], 1);
+			let ev = SendEvent::from_node(&nodes[2]);
+			nodes[0].node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+			do_commitment_signed_dance(&nodes[0], &nodes[2], &ev.commitment_msg, false, true);
+			nodes[0].node.process_pending_htlc_forwards();
+			match nodes[0].node.get_and_clear_pending_events().remove(0) {
+				Event::HTLCIntercepted {
+					intercept_id,
+					expected_outbound_amount_msat,
+					inbound_amount_msat,
+					..
+				} => (intercept_id, payment_hash, expected_outbound_amount_msat, inbound_amount_msat),
+				other => panic!("expected HTLCIntercepted, got {:?}", other),
+			}
+		};
+
+		let scid = nodes[0].node.get_intercept_scid();
+		let mut params = test_opening_fee_params();
+		params.min_fee_msat = 100_000;
+		params.min_payment_size_msat = 1_000_000;
+		let mut peer_state = PeerState::new();
+		peer_state.insert_outbound_channel(
+			scid,
+			OutboundJITChannel::new(Some(10_000_000), params, 901, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(901, scid);
+		let mut per_peer_state = new_hash_map();
+		per_peer_state.insert(client_node_id, Mutex::new(peer_state));
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let notifier = Arc::new(Notifier::new());
+		let handler_inner = LSPS2ServiceHandler::new(
+			per_peer_state,
+			Arc::new(MessageQueue::new(Arc::clone(&notifier))),
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), notifier)),
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret: [11; 32] },
+		)
+		.unwrap();
+		let handler = LSPS2ServiceHandlerSync::from_inner(&handler_inner);
+
+		let (id1, hash1, out1, in1) = send_to_intercept(scid, 10_000_000);
+		handler.htlc_intercepted(scid, id1, out1, hash1, in1).unwrap();
+		assert_eq!(handler.buys_awaiting_channel(&client_node_id).len(), 1);
+		assert_eq!(handler.counterparty_awaiting_channel(scid), Some(client_node_id));
+
+		// Drop the HTLC from ChannelManager without delivering HTLCHandlingFailed to LSPS2 yet.
+		nodes[0].node.fail_intercepted_htlc(id1).unwrap();
+		assert!(!nodes[0].node.is_intercepted_htlc_pending(id1));
+
+		// Buy must be hidden from buys_awaiting_channel / counterparty_awaiting_channel and
+		// splice_initiated must refuse rather than starting a splice for dead HTLCs.
+		assert!(handler.buys_awaiting_channel(&client_node_id).is_empty());
+		assert_eq!(handler.counterparty_awaiting_channel(scid), None);
+		assert!(matches!(
+			handler.splice_initiated(&client_node_id, 901, &chan_id, 999),
+			Err(LSPS2ServiceError::InvalidState(_))
+		));
+		assert!(handler.pending_splices(None).is_empty());
+
+		// Drain failure back to payer.
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_u = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		nodes[2].node.handle_update_fail_htlc(service_node_id, &fail_u.update_fail_htlcs[0]);
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_u.commitment_signed, false, false);
+		let _ = nodes[2].node.get_and_clear_pending_events();
+
+		// A fresh live retry makes the buy awaiting and spliceable again.
+		let (id2, hash2, out2, in2) = send_to_intercept(scid, 10_000_000);
+		handler.htlc_intercepted(scid, id2, out2, hash2, in2).unwrap();
+		assert_eq!(handler.buys_awaiting_channel(&client_node_id).len(), 1);
+		assert_eq!(handler.counterparty_awaiting_channel(scid), Some(client_node_id));
+		handler.splice_initiated(&client_node_id, 901, &chan_id, 1000).unwrap();
+		assert_eq!(handler.pending_splices(Some(&client_node_id)).len(), 1);
+
+		// Clean up before drop.
+		nodes[0].node.fail_intercepted_htlc(id2).unwrap();
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_u2 = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		nodes[2].node.handle_update_fail_htlc(service_node_id, &fail_u2.update_fail_htlcs[0]);
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_u2.commitment_signed, false, false);
+		let _ = nodes[2].node.get_and_clear_pending_events();
+		let _ = nodes[0].node.get_and_clear_pending_msg_events();
 	}
 }
