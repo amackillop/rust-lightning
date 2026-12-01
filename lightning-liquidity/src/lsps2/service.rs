@@ -201,7 +201,15 @@ enum OutboundJITChannelState {
 	PendingInitialPayment { payment_queue: PaymentQueue },
 	/// An initial payment of sufficient size was intercepted to the JIT channel SCID, triggering the
 	/// opening of the channel. We are awaiting the completion of the channel establishment.
-	PendingChannelOpen { payment_queue: PaymentQueue, opening_fee_msat: u64 },
+	PendingChannelOpen {
+		payment_queue: PaymentQueue,
+		opening_fee_msat: u64,
+		/// The amount the [`LSPS2ServiceEvent::OpenChannel`] event named, or `None` for state
+		/// persisted before it was recorded.
+		///
+		/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
+		amt_to_forward_msat: Option<u64>,
+	},
 	/// The channel is open and a payment was forwarded while skimming the JIT channel fee.
 	/// No further payments can be forwarded until the pending payment succeeds or fails, as we need
 	/// to know whether the JIT channel fee needs to be skimmed from a next payment or not.
@@ -282,6 +290,7 @@ impl OutboundJITChannelState {
 					*self = OutboundJITChannelState::PendingChannelOpen {
 						payment_queue: core::mem::take(payment_queue),
 						opening_fee_msat,
+						amt_to_forward_msat: Some(amt_to_forward_msat),
 					};
 					let open_channel = HTLCInterceptedAction::OpenChannel(OpenChannelParams {
 						opening_fee_msat,
@@ -301,12 +310,17 @@ impl OutboundJITChannelState {
 					}
 				}
 			},
-			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee_msat } => {
+			OutboundJITChannelState::PendingChannelOpen {
+				payment_queue,
+				opening_fee_msat,
+				amt_to_forward_msat,
+			} => {
 				let mut payment_queue = core::mem::take(payment_queue);
 				payment_queue.add_htlc(htlc);
 				*self = OutboundJITChannelState::PendingChannelOpen {
 					payment_queue,
 					opening_fee_msat: *opening_fee_msat,
+					amt_to_forward_msat: *amt_to_forward_msat,
 				};
 				Ok(None)
 			},
@@ -368,7 +382,9 @@ impl OutboundJITChannelState {
 		&mut self, channel_id: ChannelId, payment_size_msat: &Option<u64>,
 	) -> Result<Option<ForwardPaymentAction>, ChannelStateError> {
 		match self {
-			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee_msat } => {
+			OutboundJITChannelState::PendingChannelOpen {
+				payment_queue, opening_fee_msat, ..
+			} => {
 				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
 				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
 				{
@@ -504,6 +520,7 @@ impl_writeable_tlv_based_enum!(OutboundJITChannelState,
 	},
 	(2, PendingChannelOpen) => {
 		(0, payment_queue, required),
+		(1, amt_to_forward_msat, option),
 		(2, opening_fee_msat, required),
 	},
 	(4, PendingPaymentForward) => {
@@ -539,6 +556,33 @@ impl_writeable_tlv_based!(OutboundJITChannel, {
 });
 
 impl OutboundJITChannel {
+	/// The buy's [`BuyAwaitingChannel`] view while it awaits its channel.
+	fn awaiting_channel(&self, intercept_scid: u64) -> Option<BuyAwaitingChannel> {
+		let OutboundJITChannelState::PendingChannelOpen {
+			payment_queue,
+			opening_fee_msat,
+			amt_to_forward_msat,
+		} = &self.state
+		else {
+			return None;
+		};
+		// Recomputed as on interception, from the payment that triggered the open, for state that
+		// did not record it.
+		let amt_to_forward_msat = amt_to_forward_msat.or_else(|| {
+			let payment_size_msat =
+				self.payment_size_msat.or_else(|| payment_queue.first_payment_msat())?;
+			Some(payment_size_msat.saturating_sub(*opening_fee_msat))
+		});
+		debug_assert!(amt_to_forward_msat.is_some(), "A buy awaiting its channel holds a payment");
+		let amt_to_forward_msat = amt_to_forward_msat?;
+		Some(BuyAwaitingChannel {
+			user_channel_id: self.user_channel_id,
+			intercept_scid,
+			amt_to_forward_msat,
+			opening_fee_msat: *opening_fee_msat,
+		})
+	}
+
 	fn new(
 		payment_size_msat: Option<u64>, opening_fee_params: LSPS2OpeningFeeParams,
 		user_channel_id: u128, client_trusts_lsp: bool,
@@ -650,6 +694,23 @@ impl OutboundJITChannel {
 	}
 }
 
+/// A buy whose [`LSPS2ServiceEvent::OpenChannel`] event was emitted but which does not yet have a
+/// channel, as returned by [`LSPS2ServiceHandler::buys_awaiting_channel`].
+///
+/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuyAwaitingChannel {
+	/// The `user_channel_id` of the buy's [`LSPS2ServiceEvent::OpenChannel`] event.
+	///
+	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
+	pub user_channel_id: u128,
+	/// The intercept SCID of the buy.
+	pub intercept_scid: u64,
+	/// The amount to forward to the client once its channel is ready.
+	pub amt_to_forward_msat: u64,
+	/// The fee to skim from the forwarded payment.
+	pub opening_fee_msat: u64,
+}
 pub(crate) struct PeerState {
 	outbound_channels_by_intercept_scid: HashMap<u64, OutboundJITChannel>,
 	intercept_scid_by_user_channel_id: HashMap<u128, u64>,
@@ -1576,6 +1637,32 @@ where
 		})?;
 
 		Ok(())
+	}
+
+	/// Returns the buys of `counterparty_node_id` whose [`LSPS2ServiceEvent::OpenChannel`] event
+	/// was emitted but which do not yet have a channel.
+	///
+	/// [`LSPS2ServiceEvent::OpenChannel`] events are not replayed once handled, so use this to
+	/// resume buys you deferred, e.g., to wait for an existing channel with the client to become
+	/// usable, after a restart or when the client reconnects. A buy whose channel you are already
+	/// opening is listed too, until [`Self::channel_ready`] is called for it, and so is a buy whose
+	/// event is still queued, so handling a listed buy must be idempotent with handling its event,
+	/// as a replayed event's must be.
+	///
+	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
+	pub fn buys_awaiting_channel(
+		&self, counterparty_node_id: &PublicKey,
+	) -> Vec<BuyAwaitingChannel> {
+		let outer_state_lock = self.per_peer_state.read().unwrap();
+		let Some(inner_state_lock) = outer_state_lock.get(counterparty_node_id) else {
+			return Vec::new();
+		};
+		let peer_state = inner_state_lock.lock().unwrap();
+		peer_state
+			.outbound_channels_by_intercept_scid
+			.iter()
+			.filter_map(|(intercept_scid, entry)| entry.awaiting_channel(*intercept_scid))
+			.collect()
 	}
 
 	/// Forward [`Event::ChannelReady`] event parameters into this function.
@@ -2584,6 +2671,14 @@ where
 		}
 	}
 
+	/// Returns the buys of `counterparty_node_id` awaiting a channel.
+	///
+	/// Wraps [`LSPS2ServiceHandler::buys_awaiting_channel`].
+	pub fn buys_awaiting_channel(
+		&self, counterparty_node_id: &PublicKey,
+	) -> Vec<BuyAwaitingChannel> {
+		self.inner.buys_awaiting_channel(counterparty_node_id)
+	}
 	/// Forward [`Event::ChannelReady`] event parameters into this function.
 	///
 	/// Wraps [`LSPS2ServiceHandler::channel_ready`].
@@ -3147,6 +3242,77 @@ mod tests {
 		peer_state.needs_persist = false;
 		assert_eq!(peer_state.remove_terminal_channel_state(stale_channel_id), None);
 		assert!(!peer_state.needs_persist);
+	}
+
+	fn pending_open_entry(payment_size_msat: Option<u64>) -> OutboundJITChannel {
+		let opening_fee_params = LSPS2OpeningFeeParams {
+			min_fee_msat: 10_000_000,
+			proportional: 10_000,
+			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+			min_lifetime: 4032,
+			max_client_to_self_delay: 2016,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 1_000_000_000,
+			promise: "ignore".to_string(),
+		};
+		let mut entry = OutboundJITChannel::new(payment_size_msat, opening_fee_params, 46, false);
+		entry.state = OutboundJITChannelState::PendingChannelOpen {
+			payment_queue: PaymentQueue::new(),
+			opening_fee_msat: 10_000_000,
+			amt_to_forward_msat: Some(90_000_000),
+		};
+		entry
+	}
+	#[test]
+	fn a_variable_amount_buy_recomputes_its_amount_from_the_triggering_payment() {
+		let mut entry = pending_open_entry(None);
+		let htlc = |id: u8, amount_msat| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([id; 32]),
+		};
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(htlc(1, 50_000_000));
+		payment_queue.add_htlc(htlc(2, 80_000_000));
+		entry.state = OutboundJITChannelState::PendingChannelOpen {
+			payment_queue,
+			opening_fee_msat: 10_000_000,
+			amt_to_forward_msat: None,
+		};
+		let awaiting = entry.awaiting_channel(45).unwrap();
+		assert_eq!(awaiting.amt_to_forward_msat, 40_000_000);
+	}
+
+	#[test]
+	fn the_recorded_amount_survives_a_restart_and_older_state_reads_without_it() {
+		for amt_to_forward_msat in [Some(90_000_000), None] {
+			let state = OutboundJITChannelState::PendingChannelOpen {
+				payment_queue: PaymentQueue::new(),
+				opening_fee_msat: 10_000_000,
+				amt_to_forward_msat,
+			};
+			let decoded = OutboundJITChannelState::read(&mut Cursor::new(&state.encode())).unwrap();
+			match decoded {
+				OutboundJITChannelState::PendingChannelOpen {
+					amt_to_forward_msat: decoded,
+					..
+				} => assert_eq!(decoded, amt_to_forward_msat),
+				other => panic!("Unexpected state {:?}", other),
+			}
+		}
+	}
+
+	#[test]
+	fn a_buy_persisted_before_its_amount_was_recorded_recomputes_it() {
+		let mut entry = pending_open_entry(Some(100_000_000));
+		entry.state = OutboundJITChannelState::PendingChannelOpen {
+			payment_queue: PaymentQueue::new(),
+			opening_fee_msat: 10_000_000,
+			amt_to_forward_msat: None,
+		};
+		let awaiting = entry.awaiting_channel(45).unwrap();
+		assert_eq!(awaiting.amt_to_forward_msat, 90_000_000);
+		assert_eq!(awaiting.opening_fee_msat, 10_000_000);
 	}
 
 	#[test]
