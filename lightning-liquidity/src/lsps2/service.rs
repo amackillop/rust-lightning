@@ -2769,6 +2769,31 @@ where
 		awaiting.then_some(counterparty_node_id)
 	}
 
+	/// Returns every counterparty that has at least one buy listed by
+	/// [`Self::buys_awaiting_channel`].
+	///
+	/// Unlike scanning `ChannelManager::list_channels`, this also finds counterparties with a
+	/// deferred buy whose channel has since closed or was never opened, e.g., after a restart.
+	pub fn counterparties_awaiting_channel(&self) -> Vec<PublicKey> {
+		let channel_manager = self.channel_manager.get_cm();
+		let outer_state_lock = self.per_peer_state.read().unwrap();
+		outer_state_lock
+			.iter()
+			.filter_map(|(counterparty_node_id, inner_state_lock)| {
+				let peer_state = inner_state_lock.lock().unwrap();
+				let awaiting =
+					peer_state.outbound_channels_by_intercept_scid.iter().any(|(scid, entry)| {
+						entry
+							.awaiting_channel(*scid, |id| {
+								channel_manager.is_intercepted_htlc_pending(id)
+							})
+							.is_some()
+					});
+				awaiting.then_some(*counterparty_node_id)
+			})
+			.collect()
+	}
+
 	/// Records that an existing ready channel `channel_id` with `counterparty_node_id` is being
 	/// spliced with caller-chosen `user_splice_id` to serve the buy identified by
 	/// `user_channel_id`.
@@ -4204,6 +4229,14 @@ where
 	/// Wraps [`LSPS2ServiceHandler::counterparty_awaiting_channel`].
 	pub fn counterparty_awaiting_channel(&self, intercept_scid: u64) -> Option<PublicKey> {
 		self.inner.counterparty_awaiting_channel(intercept_scid)
+	}
+
+	/// Returns every counterparty that has at least one buy listed by
+	/// [`Self::buys_awaiting_channel`].
+	///
+	/// Wraps [`LSPS2ServiceHandler::counterparties_awaiting_channel`].
+	pub fn counterparties_awaiting_channel(&self) -> Vec<PublicKey> {
+		self.inner.counterparties_awaiting_channel()
 	}
 	/// Records that an existing ready channel is being spliced to serve a buy.
 	///
@@ -8332,6 +8365,157 @@ mod tests {
 		do_commitment_signed_dance(&nodes[2], &nodes[0], &fulfill_payer_2.commitment_signed, false, false);
 		let _ = nodes[2].node.get_and_clear_pending_events();
 		check_added_monitors(&nodes[2], 1);
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn counterparties_awaiting_channel_lists_peers_without_open_channels() {
+		use alloc::collections::VecDeque;
+		use lightning::events::Event;
+		use lightning::ln::channelmanager::PaymentId;
+		use lightning::ln::functional_test_utils::*;
+		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler};
+		use lightning::ln::outbound_payment::RecipientOnionFields;
+		use lightning::routing::gossip::RoutingFees;
+		use lightning::routing::router::{
+			PaymentParameters, RouteHint, RouteHintHop, RouteParameters,
+		};
+		use lightning::util::config::HTLCInterceptionFlags;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut service_cfg = test_default_channel_config();
+		service_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+		let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[Some(service_cfg), None, None]);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+		// Only payer (nodes[2]) -> service (nodes[0]) has a channel; client (nodes[1]) has none.
+		create_announced_chan_between_nodes(&nodes, 2, 0);
+
+		let service_node_id = nodes[0].node.get_our_node_id();
+		let client_a_id = nodes[1].node.get_our_node_id();
+		let client_b_id = nodes[2].node.get_our_node_id();
+
+		let scid_a = nodes[0].node.get_intercept_scid();
+		let scid_b = nodes[0].node.get_intercept_scid();
+		let params = LSPS2OpeningFeeParams {
+			min_fee_msat: 100_000,
+			proportional: 0,
+			valid_until: LSPSDateTime::from_str("2099-01-01T00:00:00Z").unwrap(),
+			min_lifetime: 1000,
+			max_client_to_self_delay: 2016,
+			min_payment_size_msat: 1_000_000,
+			max_payment_size_msat: 100_000_000,
+			promise: "promise".to_string(),
+		};
+
+		let mut peer_state_a = PeerState::new();
+		peer_state_a.outbound_channels_by_intercept_scid.insert(
+			scid_a,
+			OutboundJITChannel::new(Some(10_000_000), params.clone(), 101, false),
+		);
+		peer_state_a.intercept_scid_by_user_channel_id.insert(101, scid_a);
+
+		let mut peer_state_b = PeerState::new();
+		peer_state_b.outbound_channels_by_intercept_scid.insert(
+			scid_b,
+			OutboundJITChannel::new(Some(10_000_000), params, 102, false),
+		);
+		peer_state_b.intercept_scid_by_user_channel_id.insert(102, scid_b);
+
+		let mut per_peer_state = new_hash_map();
+		per_peer_state.insert(client_a_id, Mutex::new(peer_state_a));
+		per_peer_state.insert(client_b_id, Mutex::new(peer_state_b));
+
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let notifier = Arc::new(Notifier::new());
+		let handler_inner = LSPS2ServiceHandler::new(
+			per_peer_state,
+			Arc::new(MessageQueue::new(Arc::clone(&notifier))),
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), notifier)),
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret: [21; 32] },
+		)
+		.unwrap();
+		let handler = LSPS2ServiceHandlerSync::from_inner(&handler_inner);
+
+		// Neither peer has an intercepted payment yet.
+		assert!(handler.counterparties_awaiting_channel().is_empty());
+
+		// Send a payment to client_a's intercept SCID while client_a has zero open channels.
+		let (payment_hash, payment_secret, _) = nodes[1]
+			.node
+			.create_inbound_payment(None, 3600, Some(TEST_FINAL_CLTV as u16), None)
+			.unwrap();
+		let route_hint = RouteHint(vec![RouteHintHop {
+			src_node_id: service_node_id,
+			short_channel_id: scid_a,
+			fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+			cltv_expiry_delta: 144,
+			htlc_minimum_msat: None,
+			htlc_maximum_msat: None,
+		}]);
+		let payment_params = PaymentParameters::from_node_id(client_a_id, TEST_FINAL_CLTV)
+			.with_route_hints(vec![route_hint])
+			.unwrap()
+			.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+			.unwrap();
+		let route = get_route(
+			&nodes[2],
+			&RouteParameters::from_payment_params_and_value(payment_params, 10_000_000),
+		)
+		.unwrap();
+		nodes[2]
+			.node
+			.send_payment_with_route(
+				route,
+				payment_hash,
+				RecipientOnionFields::secret_only(payment_secret, 10_000_000),
+				PaymentId(payment_hash.0),
+			)
+			.unwrap();
+		check_added_monitors(&nodes[2], 1);
+		let ev = SendEvent::from_node(&nodes[2]);
+		nodes[0].node.handle_update_add_htlc(client_b_id, &ev.msgs[0]);
+		do_commitment_signed_dance(&nodes[0], &nodes[2], &ev.commitment_msg, false, true);
+		nodes[0].node.process_pending_htlc_forwards();
+		let (intercept_id, expected_out, inbound_amt) =
+			match nodes[0].node.get_and_clear_pending_events().remove(0) {
+				Event::HTLCIntercepted {
+					intercept_id,
+					expected_outbound_amount_msat,
+					inbound_amount_msat,
+					..
+				} => (intercept_id, expected_outbound_amount_msat, inbound_amount_msat),
+				other => panic!("expected HTLCIntercepted, got {:?}", other),
+			};
+
+		handler
+			.htlc_intercepted(scid_a, intercept_id, expected_out, payment_hash, inbound_amt)
+			.unwrap();
+
+		assert!(nodes[0].node.list_channels_with_counterparty(&client_a_id).is_empty());
+		assert_eq!(handler.counterparties_awaiting_channel(), vec![client_a_id]);
+
+		// Failing the buy removes client_a from counterparties_awaiting_channel.
+		handler.channel_open_failed(&client_a_id, 101).unwrap();
+		assert!(handler.counterparties_awaiting_channel().is_empty());
+
+		// Clean up the failed HTLC on the mock network before drop.
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_ev = get_htlc_update_msgs(&nodes[0], &client_b_id);
+		nodes[2].node.handle_update_fail_htlc(service_node_id, &fail_ev.update_fail_htlcs[0]);
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_ev.commitment_signed, false, false);
+		let _ = nodes[2].node.get_and_clear_pending_events();
 		let _ = nodes[0].node.get_and_clear_pending_events();
 		let _ = nodes[0].node.get_and_clear_pending_msg_events();
 	}
