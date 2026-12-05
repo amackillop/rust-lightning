@@ -4663,10 +4663,8 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			feerate_per_kw: open_channel_fields.commitment_feerate_sat_per_1000_weight,
 			counterparty_dust_limit_satoshis: open_channel_fields.dust_limit_satoshis,
 			holder_dust_limit_satoshis: MIN_CHAN_DUST_LIMIT_SATOSHIS,
-			counterparty_max_htlc_value_in_flight_msat: cmp::min(
-				open_channel_fields.max_htlc_value_in_flight_msat,
-				channel_value_satoshis * 1000,
-			),
+			counterparty_max_htlc_value_in_flight_msat: open_channel_fields
+				.max_htlc_value_in_flight_msat,
 			holder_max_htlc_value_in_flight_msat: get_holder_max_htlc_value_in_flight_msat(
 				channel_value_satoshis,
 				announce_for_forwarding,
@@ -5444,10 +5442,8 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		};
 
 		self.counterparty_dust_limit_satoshis = common_fields.dust_limit_satoshis;
-		self.counterparty_max_htlc_value_in_flight_msat = cmp::min(
-			common_fields.max_htlc_value_in_flight_msat,
-			funding.get_value_satoshis() * 1000,
-		);
+		self.counterparty_max_htlc_value_in_flight_msat =
+			common_fields.max_htlc_value_in_flight_msat;
 		funding.counterparty_selected_channel_reserve_satoshis = Some(channel_reserve_satoshis);
 		self.counterparty_htlc_minimum_msat = common_fields.htlc_minimum_msat;
 		self.counterparty_max_accepted_htlcs = common_fields.max_accepted_htlcs;
@@ -5507,7 +5503,15 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 	/// Allowed in any state (including after shutdown), but will return none before TheirInitSent
 	pub fn get_counterparty_htlc_maximum_msat(&self, funding: &FundingScope) -> Option<u64> {
-		funding.get_htlc_maximum_msat(self.counterparty_max_htlc_value_in_flight_msat)
+		funding.get_htlc_maximum_msat(self.get_counterparty_max_htlc_value_in_flight_msat(funding))
+	}
+
+	/// The counterparty's `max_htlc_value_in_flight_msat`, capped at `funding`'s value.
+	fn get_counterparty_max_htlc_value_in_flight_msat(&self, funding: &FundingScope) -> u64 {
+		cmp::min(
+			self.counterparty_max_htlc_value_in_flight_msat,
+			funding.get_value_satoshis() * 1000,
+		)
 	}
 
 	pub fn get_fee_proportional_millionths(&self) -> u32 {
@@ -5771,7 +5775,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			counterparty_htlc_minimum_msat: self.counterparty_htlc_minimum_msat,
 			counterparty_max_accepted_htlcs: self.counterparty_max_accepted_htlcs as u64,
 			counterparty_max_htlc_value_in_flight_msat: self
-				.counterparty_max_htlc_value_in_flight_msat,
+				.get_counterparty_max_htlc_value_in_flight_msat(funding),
 		}
 	}
 
@@ -12209,7 +12213,7 @@ where
 				}
 				res
 			},
-			counterparty_max_htlc_value_in_flight_msat: self.context.counterparty_max_htlc_value_in_flight_msat,
+			counterparty_max_htlc_value_in_flight_msat: self.context.get_counterparty_max_htlc_value_in_flight_msat(&self.funding),
 			counterparty_dust_limit_msat: self.context.counterparty_dust_limit_satoshis * 1000,
 		}
 	}
@@ -15460,7 +15464,7 @@ where
 			// to use full capacity. This is an effort to reduce routing failures, because in many cases
 			// channel might have been used to route very small values (either by honest users or as DoS).
 			self.funding.get_value_satoshis() * 1000 * 9 / 10,
-			self.context.counterparty_max_htlc_value_in_flight_msat,
+			self.context.get_counterparty_max_htlc_value_in_flight_msat(&self.funding),
 		);
 	}
 
