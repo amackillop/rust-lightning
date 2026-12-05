@@ -2190,6 +2190,139 @@ fn test_splice_out_caps_max_in_flight_at_new_value() {
 	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
 }
 
+#[cfg(test)]
+fn config_with_max_in_flight_percentage(percentage: u8) -> UserConfig {
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		percentage;
+	config
+}
+
+#[cfg(test)]
+fn advertised_max_in_flight_msat(node: &Node) -> Option<u64> {
+	node.node.list_channels()[0].counterparty.outbound_max_htlc_value_in_flight_msat
+}
+
+#[test]
+fn test_splice_in_raises_max_in_flight_at_full_percentage() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = config_with_max_in_flight_percentage(100);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	assert_eq!(advertised_max_in_flight_msat(&nodes[0]), Some(u64::MAX));
+
+	splice_in_unlocked(&nodes, channel_id, Amount::from_sat(initial_channel_value_sat * 2));
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let htlc_limit_msat = next_outbound_htlc_limit_msat(&nodes[0]);
+	assert!(htlc_limit_msat > initial_channel_value_sat * 1000);
+	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
+}
+
+#[test]
+fn test_splice_in_keeps_max_in_flight_below_full_percentage() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = config_with_max_in_flight_percentage(50);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let max_in_flight_msat = initial_channel_value_sat * 1000 / 2;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	assert_eq!(advertised_max_in_flight_msat(&nodes[0]), Some(max_in_flight_msat));
+
+	splice_in_unlocked(&nodes, channel_id, Amount::from_sat(initial_channel_value_sat * 2));
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let htlc_limit_msat = next_outbound_htlc_limit_msat(&nodes[0]);
+	assert_eq!(htlc_limit_msat, max_in_flight_msat);
+	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
+}
+
+#[test]
+fn test_splice_in_keeps_max_in_flight_of_peer_capping_it_at_opening_value() {
+	// A receiver that advertises the opening value, as LDK did before following splices at 100%.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let channel_id = create_announced_chan_with_max_in_flight(
+		&nodes,
+		initial_channel_value_sat,
+		initial_channel_value_sat * 1000,
+	);
+
+	splice_in_unlocked(&nodes, channel_id, Amount::from_sat(initial_channel_value_sat * 2));
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let htlc_limit_msat = next_outbound_htlc_limit_msat(&nodes[0]);
+	assert_eq!(htlc_limit_msat, initial_channel_value_sat * 1000);
+	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
+}
+
+#[test]
+fn test_splice_in_keeps_max_in_flight_of_sender_capping_it_at_opening_value() {
+	// A sender that capped the receiver's `u64::MAX` at the opening value on receipt, as LDK did
+	// before clamping it per funding.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = config_with_max_in_flight_percentage(100);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	{
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let channel =
+			get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, channel_id);
+		channel.context_mut().counterparty_max_htlc_value_in_flight_msat =
+			initial_channel_value_sat * 1000;
+	}
+
+	splice_in_unlocked(&nodes, channel_id, Amount::from_sat(initial_channel_value_sat * 2));
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let htlc_limit_msat = next_outbound_htlc_limit_msat(&nodes[0]);
+	assert_eq!(htlc_limit_msat, initial_channel_value_sat * 1000);
+	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
+}
+
+#[test]
+fn test_splice_out_lowers_max_in_flight_at_full_percentage() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = config_with_max_in_flight_percentage(100);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	let new_channel_value_sat = initial_channel_value_sat / 2;
+	splice_out_unlocked(
+		&nodes,
+		channel_id,
+		Amount::from_sat(initial_channel_value_sat - new_channel_value_sat),
+	);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let htlc_limit_msat = next_outbound_htlc_limit_msat(&nodes[0]);
+	assert!(htlc_limit_msat < new_channel_value_sat * 1000);
+	send_payment(&nodes[0], &[&nodes[1]], htlc_limit_msat);
+}
+
 #[test]
 fn test_splice_in_and_out_funds_outputs_from_inputs() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
