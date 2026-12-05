@@ -5493,7 +5493,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 	/// Allowed in any state (including after shutdown), but will return none before TheirInitSent
 	pub fn get_holder_htlc_maximum_msat(&self, funding: &FundingScope) -> Option<u64> {
-		funding.get_htlc_maximum_msat(self.holder_max_htlc_value_in_flight_msat)
+		funding.get_htlc_maximum_msat(self.get_holder_max_htlc_value_in_flight_msat(funding))
+	}
+
+	/// Our `max_htlc_value_in_flight_msat`, capped at `funding`'s value.
+	fn get_holder_max_htlc_value_in_flight_msat(&self, funding: &FundingScope) -> u64 {
+		cmp::min(self.holder_max_htlc_value_in_flight_msat, funding.get_value_satoshis() * 1000)
 	}
 
 	/// Allowed in any state (including after shutdown)
@@ -5951,10 +5956,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				self.holder_max_accepted_htlcs,
 			)));
 		}
-		if inbound_htlcs_value_msat > self.holder_max_htlc_value_in_flight_msat {
+		let holder_max_htlc_value_in_flight_msat =
+			self.get_holder_max_htlc_value_in_flight_msat(funding);
+		if inbound_htlcs_value_msat > holder_max_htlc_value_in_flight_msat {
 			return Err(ChannelError::close(format!(
 				"Remote HTLC add would put them over our max HTLC value ({})",
-				self.holder_max_htlc_value_in_flight_msat,
+				holder_max_htlc_value_in_flight_msat,
 			)));
 		}
 
@@ -7172,7 +7179,8 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 /// or [`ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage`]
 /// depending on the value of [`ChannelHandshakeConfig::announce_for_forwarding`].
 ///
-/// The effective percentage is lower bounded by 1% and upper bounded by 100%.
+/// The effective percentage is lower bounded by 1% and upper bounded by 100%. At 100% it is
+/// `u64::MAX`, as each funding's value is the limit, which then follows the channel across splices.
 ///
 /// [`ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage`]: crate::util::config::ChannelHandshakeConfig::announced_channel_max_inbound_htlc_value_in_flight_percentage
 /// [`ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage`]: crate::util::config::ChannelHandshakeConfig::unannounced_channel_max_inbound_htlc_value_in_flight_percentage
@@ -7192,7 +7200,11 @@ fn get_holder_max_htlc_value_in_flight_msat(
 	} else {
 		config_setting as u64
 	};
-	channel_value_satoshis * 10 * configured_percent
+	if configured_percent == 100 {
+		u64::MAX
+	} else {
+		channel_value_satoshis * 10 * configured_percent
+	}
 }
 
 /// This is for legacy reasons, present for forward-compatibility.
@@ -19237,10 +19249,11 @@ mod tests {
 
 		// Test that `OutboundV1Channel::new` uses the upper bound of the configurable percentage values
 		// (100%) if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a larger value
-		// than 100.
+		// than 100. At 100% the limit is advertised as `u64::MAX` and enforced as the channel's value.
 		let chan_6 = OutboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, outbound_node_id, &channelmanager::provided_init_features(&config_101_percent), 10000000, 100000, 42, &config_101_percent, 0, 42, None, &logger, None).unwrap();
 		let chan_6_value_msat = chan_6.funding.get_value_satoshis() * 1000;
-		assert_eq!(chan_6.context.holder_max_htlc_value_in_flight_msat, chan_6_value_msat);
+		assert_eq!(chan_6.context.holder_max_htlc_value_in_flight_msat, u64::MAX);
+		assert_eq!(chan_6.context.get_holder_max_htlc_value_in_flight_msat(&chan_6.funding), chan_6_value_msat);
 
 		// Test that `InboundV1Channel::new` uses the lower bound of the configurable percentage values (1%)
 		// if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a value less than 1.
@@ -19250,10 +19263,11 @@ mod tests {
 
 		// Test that `InboundV1Channel::new` uses the upper bound of the configurable percentage values
 		// (100%) if `(un)announced_channel_max_inbound_htlc_value_in_flight_percentage` is set to a larger value
-		// than 100.
+		// than 100. At 100% the limit is advertised as `u64::MAX` and enforced as the channel's value.
 		let chan_8 = InboundV1Channel::<&TestKeysInterface>::new(&feeest, &&keys_provider, &&keys_provider, inbound_node_id, &channelmanager::provided_channel_type_features(&config_101_percent), &channelmanager::provided_init_features(&config_101_percent), &chan_1_open_channel_msg, 7, &config_101_percent, 0, &&logger, None).unwrap();
 		let chan_8_value_msat = chan_8.funding.get_value_satoshis() * 1000;
-		assert_eq!(chan_8.context.holder_max_htlc_value_in_flight_msat, chan_8_value_msat);
+		assert_eq!(chan_8.context.holder_max_htlc_value_in_flight_msat, u64::MAX);
+		assert_eq!(chan_8.context.get_holder_max_htlc_value_in_flight_msat(&chan_8.funding), chan_8_value_msat);
 	}
 
 	#[test]

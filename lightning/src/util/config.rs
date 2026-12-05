@@ -82,7 +82,10 @@ pub struct ChannelHandshakeConfig {
 	///
 	/// Minimum value: `1` (Any values less will be treated as `1` instead.)
 	///
-	/// Maximum value: `100` (Any values larger will be treated as `100` instead.)
+	/// Maximum value: `100` (Any values larger will be treated as `100` instead.) At `100`, we
+	/// advertise a limit of `u64::MAX` and enforce the value of each funding transaction instead,
+	/// so that the limit follows the channel's value across splices. Below `100`, the limit is a
+	/// share of the channel's value at open, which splices do not change.
 	pub announced_channel_max_inbound_htlc_value_in_flight_percentage: u8,
 	/// Sets the maximum percentage of the total channel value that can be allocated to inbound
 	/// HTLCs in unannounced channels.
@@ -104,7 +107,10 @@ pub struct ChannelHandshakeConfig {
 	///
 	/// Minimum value: `1` (Any values less will be treated as `1` instead.)
 	///
-	/// Maximum value: `100` (Any values larger will be treated as `100` instead.)
+	/// Maximum value: `100` (Any values larger will be treated as `100` instead.) At `100`, we
+	/// advertise a limit of `u64::MAX` and enforce the value of each funding transaction instead,
+	/// so that the limit follows the channel's value across splices. Below `100`, the limit is a
+	/// share of the channel's value at open, which splices do not change.
 	pub unannounced_channel_max_inbound_htlc_value_in_flight_percentage: u8,
 	/// Set to announce the channel publicly and notify all nodes that they can route via this
 	/// channel.
