@@ -5483,6 +5483,12 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		funding.get_htlc_maximum_msat(self.get_counterparty_max_htlc_value_in_flight_msat(funding))
 	}
 
+	/// The counterparty's `max_htlc_value_in_flight_msat` as it advertised it, or `None` before it
+	/// did.
+	pub fn get_counterparty_advertised_max_htlc_value_in_flight_msat(&self) -> Option<u64> {
+		self.have_received_message().then_some(self.counterparty_max_htlc_value_in_flight_msat)
+	}
+
 	/// The counterparty's `max_htlc_value_in_flight_msat`, capped at `funding`'s value.
 	fn get_counterparty_max_htlc_value_in_flight_msat(&self, funding: &FundingScope) -> u64 {
 		cmp::min(

@@ -224,6 +224,7 @@ pub fn do_test<Out: test_logger::Output>(data: &[u8], out: Out) {
 								forwarding_info: None,
 								outbound_htlc_minimum_msat: None,
 								outbound_htlc_maximum_msat: None,
+								outbound_max_htlc_value_in_flight_msat: None,
 							},
 							funding_txo: Some(OutPoint {
 								txid: bitcoin::Txid::from_slice(&[0; 32]).unwrap(),

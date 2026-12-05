@@ -4220,6 +4220,7 @@ mod tests {
 				forwarding_info: None,
 				outbound_htlc_minimum_msat: None,
 				outbound_htlc_maximum_msat: None,
+				outbound_max_htlc_value_in_flight_msat: None,
 			},
 			funding_txo: Some(OutPoint { txid: bitcoin::Txid::from_slice(&[0; 32]).unwrap(), index: 0 }),
 			funding_redeem_script: Some(make_funding_redeemscript(
@@ -9780,6 +9781,7 @@ pub(crate) mod bench_utils {
 				forwarding_info: None,
 				outbound_htlc_minimum_msat: None,
 				outbound_htlc_maximum_msat: None,
+				outbound_max_htlc_value_in_flight_msat: None,
 			},
 			funding_txo: Some(OutPoint {
 				txid: bitcoin::Txid::from_slice(&[0; 32]).unwrap(), index: 0

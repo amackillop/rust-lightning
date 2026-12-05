@@ -283,6 +283,38 @@ fn test_inbound_anchors_config_overridden() {
 }
 
 #[test]
+fn test_channel_details_report_counterparty_advertised_max_in_flight() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let advertised = |node: &Node| {
+		node.node.list_channels()[0].counterparty.outbound_max_htlc_value_in_flight_msat
+	};
+
+	nodes[0].node.create_channel(node_b_id, 100_000, 0, 42, None, None).unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	assert_eq!(advertised(&nodes[0]), None);
+
+	handle_and_accept_open_channel(&nodes[1], node_a_id, &open_channel);
+	let mut accept_channel =
+		get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+	assert_eq!(
+		advertised(&nodes[1]),
+		Some(open_channel.common_fields.max_htlc_value_in_flight_msat)
+	);
+
+	// Reported as advertised, not capped at the channel's value.
+	accept_channel.common_fields.max_htlc_value_in_flight_msat = u64::MAX;
+	nodes[0].node.handle_accept_channel(node_b_id, &accept_channel);
+	assert_eq!(advertised(&nodes[0]), Some(u64::MAX));
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(events[..], [Event::FundingGenerationReady { .. }]));
+}
+
+#[test]
 fn test_inbound_zero_fee_commitments_manual_acceptance() {
 	let mut zero_fee_cfg = test_default_channel_config();
 	zero_fee_cfg.channel_handshake_config.negotiate_anchor_zero_fee_commitments = true;

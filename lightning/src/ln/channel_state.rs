@@ -276,6 +276,17 @@ pub struct ChannelCounterparty {
 	pub outbound_htlc_minimum_msat: Option<u64>,
 	/// The largest value HTLC (in msat) the remote peer currently will accept, for this channel.
 	pub outbound_htlc_maximum_msat: Option<u64>,
+	/// The total value of HTLCs in flight (in msat) the remote peer accepts, as it advertised in its
+	/// `OpenChannel` or `AcceptChannel` message.
+	///
+	/// Unlike [`Self::outbound_htlc_maximum_msat`], this is not capped at the channel's value, so it
+	/// tells whether a splice-in could raise the limit.
+	/// Channels opened by LDK versions which capped it at the channel's value on receipt report it
+	/// capped at the value the channel opened with.
+	///
+	/// This field is only `None` before we have received the remote peer's first message, or for
+	/// `ChannelCounterparty` objects serialized before it was added.
+	pub outbound_max_htlc_value_in_flight_msat: Option<u64>,
 }
 
 impl_writeable_tlv_based!(ChannelCounterparty, {
@@ -285,6 +296,7 @@ impl_writeable_tlv_based!(ChannelCounterparty, {
 	(8, forwarding_info, option),
 	(9, outbound_htlc_minimum_msat, option),
 	(11, outbound_htlc_maximum_msat, option),
+	(1_000_001, outbound_max_htlc_value_in_flight_msat, option), // Fork type; renumber when upstreamed
 });
 
 /// Details of a channel, as returned by [`ChannelManager::list_channels`] and [`ChannelManager::list_usable_channels`]
@@ -602,6 +614,8 @@ impl ChannelDetails {
 					None
 				},
 				outbound_htlc_maximum_msat: context.get_counterparty_htlc_maximum_msat(funding),
+				outbound_max_htlc_value_in_flight_msat: context
+					.get_counterparty_advertised_max_htlc_value_in_flight_msat(),
 			},
 			funding_txo: funding.get_funding_txo(),
 			funding_redeem_script: funding
@@ -987,6 +1001,7 @@ mod tests {
 				forwarding_info: None,
 				outbound_htlc_minimum_msat: None,
 				outbound_htlc_maximum_msat: None,
+				outbound_max_htlc_value_in_flight_msat: Some(u64::MAX),
 			},
 			funding_txo: Some(OutPoint {
 				txid: bitcoin::Txid::from_slice(&[0; 32]).unwrap(),
