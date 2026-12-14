@@ -39,9 +39,9 @@ use crate::routing::router::{PaymentParameters, RouteParameters};
 use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::string::UntrustedString;
-use crate::util::config::{ChannelConfigUpdate, UserConfig};
+use crate::util::config::{ChannelConfig, ChannelConfigUpdate, LegacyChannelConfig, UserConfig};
 use crate::util::errors::APIError;
-use crate::util::ser::Writeable;
+use crate::util::ser::{Readable, Writeable};
 use crate::util::test_channel_signer::SignerOp;
 use crate::util::wallet_utils::{
 	CoinSelection, CoinSelectionSourceSync, ConfirmedUtxo, Input, WalletSourceSync, WalletSync,
@@ -2509,7 +2509,7 @@ fn test_initiating_splice_holds_stfu_with_pending_splice() {
 fn test_splice_both_contribute_tiebreak() {
 	// Same feerate: the acceptor's change increases because is_initiator=false has lower weight.
 	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
-	do_test_splice_tiebreak(feerate, feerate, Amount::from_sat(50_000), true);
+	do_test_splice_tiebreak(feerate, feerate, Amount::from_sat(50_000), true, None);
 }
 
 #[test]
@@ -2522,6 +2522,7 @@ fn test_splice_tiebreak_higher_feerate() {
 		FeeRate::from_sat_per_kwu(feerate),
 		Amount::from_sat(50_000),
 		true,
+		None,
 	);
 }
 
@@ -2535,6 +2536,7 @@ fn test_splice_tiebreak_lower_feerate() {
 		FeeRate::from_sat_per_kwu(feerate * 3),
 		Amount::from_sat(50_000),
 		false,
+		None,
 	);
 }
 
@@ -2549,6 +2551,7 @@ fn test_splice_tiebreak_feerate_too_high() {
 		FeeRate::from_sat_per_kwu(feerate),
 		Amount::from_sat(95_000),
 		false,
+		None,
 	);
 }
 
@@ -2560,11 +2563,11 @@ fn test_splice_tiebreak_feerate_too_high() {
 #[cfg(test)]
 fn do_test_splice_tiebreak(
 	node_0_feerate: FeeRate, node_1_feerate: FeeRate, node_1_splice_value: Amount,
-	expect_acceptor_contributes: bool,
+	expect_acceptor_contributes: bool, node_1_config: Option<UserConfig>,
 ) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, node_1_config]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_id_0 = nodes[0].node.get_our_node_id();
@@ -2784,6 +2787,306 @@ fn do_test_splice_tiebreak(
 
 		lock_splice_after_blocks(&nodes[1], &nodes[0], ANTI_REORG_DELAY - 1);
 	}
+}
+
+#[cfg(test)]
+fn contribute_only_to_own_splices_config() -> UserConfig {
+	let mut config = test_default_channel_config();
+	config.channel_config.contribute_only_to_own_splices = true;
+	config
+}
+
+#[test]
+fn test_splice_tiebreak_contribute_only_to_own_splices() {
+	// The feerates that merge node 1's contribution into node 0's splice by default (see
+	// test_splice_both_contribute_tiebreak) keep it out, and node 1 splices once node 0's splice
+	// locks.
+	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
+	do_test_splice_tiebreak(
+		feerate,
+		feerate,
+		Amount::from_sat(50_000),
+		false,
+		Some(contribute_only_to_own_splices_config()),
+	);
+}
+
+#[test]
+fn test_splice_tiebreak_feerate_too_high_contribute_only_to_own_splices() {
+	// Node 0's feerate is above the maximum of node 1's queued contribution, which aborts node 0's
+	// splice by default (see test_splice_tiebreak_feerate_too_high_rejected). With the setting,
+	// node 1 accepts the splice without contributing.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[None, Some(contribute_only_to_own_splices_config())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(100_000));
+
+	let funding_template_0 = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	let wallet_0 = WalletSync::new(Arc::clone(&nodes[0].wallet_source), nodes[0].logger);
+	let node_0_funding_contribution = funding_template_0
+		.splice_in_sync(
+			Amount::from_sat(50_000),
+			FeeRate::from_sat_per_kwu(100_000),
+			FeeRate::MAX,
+			&wallet_0,
+		)
+		.unwrap();
+	nodes[0]
+		.node
+		.funding_contributed(&channel_id, &node_id_1, node_0_funding_contribution.clone(), None)
+		.unwrap();
+
+	let funding_template_1 = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
+	let wallet_1 = WalletSync::new(Arc::clone(&nodes[1].wallet_source), nodes[1].logger);
+	let node_1_funding_contribution = funding_template_1
+		.splice_in_sync(
+			Amount::from_sat(50_000),
+			FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64),
+			FeeRate::from_sat_per_kwu(3_000),
+			&wallet_1,
+		)
+		.unwrap();
+	nodes[1]
+		.node
+		.funding_contributed(&channel_id, &node_id_0, node_1_funding_contribution.clone(), None)
+		.unwrap();
+
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+	assert_eq!(splice_ack.funding_contribution_satoshis, 0);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+
+	let new_funding_script = chan_utils::make_funding_redeemscript(
+		&splice_init.funding_pubkey,
+		&splice_ack.funding_pubkey,
+	)
+	.to_p2wsh();
+	complete_interactive_funding_negotiation_for_both(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		node_0_funding_contribution,
+		None,
+		0,
+		new_funding_script,
+	);
+	let (splice_tx, splice_locked) =
+		sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]));
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+
+	// Once node 0's splice locks, node 1 starts its own with its queued contribution.
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	let stfu_1 = match lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1).stfu {
+		Some(MessageSendEvent::SendStfu { msg, .. }) => msg,
+		other => panic!("Expected node 1 to start its own splice, got {:?}", other),
+	};
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let splice_init = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceInit, node_id_0);
+	assert_eq!(
+		splice_init.funding_contribution_satoshis,
+		node_1_funding_contribution.net_value().to_sat()
+	);
+	nodes[1].node.get_and_clear_pending_msg_events();
+}
+
+#[test]
+fn test_own_contribution_carried_into_counterparty_rbf_contribute_only_to_own_splices() {
+	// With the setting, node 1's contribution to its own splice is still carried into node 0's
+	// RBF of that splice.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[None, Some(contribute_only_to_own_splices_config())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[1], &nodes[0], channel_id, added_value);
+	splice_channel(&nodes[1], &nodes[0], channel_id, funding_contribution);
+
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+	do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let tx_ack_rbf = complete_rbf_handshake(&nodes[0], &nodes[1]);
+	// The acceptor pays less weight than the initiator it was built for, so it adds the surplus.
+	let carried = tx_ack_rbf.funding_output_contribution.unwrap();
+	assert!((added_value.to_sat() as i64..2 * added_value.to_sat() as i64).contains(&carried));
+
+	nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[1].node.get_and_clear_pending_msg_events();
+}
+
+#[test]
+fn test_queued_rbf_joins_counterparty_rbf_of_own_splice_contribute_only_to_own_splices() {
+	// With the setting, node 1 still merges a queued RBF into node 0's RBF of a splice node 1
+	// contributes to, when node 0 wins the quiescence tie-break.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[None, Some(contribute_only_to_own_splices_config())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[1], &nodes[0], channel_id, added_value);
+	splice_channel(&nodes[1], &nodes[0], channel_id, funding_contribution);
+
+	// Node 1 queues an RBF adding as much again on top of its first contribution.
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+	let rbf_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 + 25);
+	let template = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
+	let wallet_1 = WalletSync::new(Arc::clone(&nodes[1].wallet_source), nodes[1].logger);
+	let node_1_rbf =
+		template.splice_in_sync(added_value, rbf_feerate, FeeRate::MAX, &wallet_1).unwrap();
+	nodes[1].node.funding_contributed(&channel_id, &node_id_0, node_1_rbf, None).unwrap();
+	do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+
+	let tx_init_rbf = get_event_msg!(nodes[0], MessageSendEvent::SendTxInitRbf, node_id_1);
+	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
+	let tx_ack_rbf = get_event_msg!(nodes[1], MessageSendEvent::SendTxAckRbf, node_id_0);
+	let merged = tx_ack_rbf.funding_output_contribution.unwrap();
+	assert!(merged >= (added_value * 2).to_sat() as i64, "The queued RBF joins, got {}", merged);
+
+	nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[1].node.get_and_clear_pending_msg_events();
+}
+
+#[test]
+fn test_contribute_only_to_own_splices_round_trips() {
+	let mut config = ChannelConfig::default();
+	config.contribute_only_to_own_splices = true;
+	assert_eq!(ChannelConfig::read(&mut &config.encode()[..]).unwrap(), config);
+	let legacy = LegacyChannelConfig { options: config, ..LegacyChannelConfig::default() };
+	let read = LegacyChannelConfig::read(&mut &legacy.encode()[..]).unwrap();
+	assert!(read.options.contribute_only_to_own_splices);
+}
+
+#[test]
+fn test_queued_contribution_does_not_rbf_counterparty_splice() {
+	do_test_queued_contribution_does_not_rbf_counterparty_splice(false);
+	do_test_queued_contribution_does_not_rbf_counterparty_splice(true);
+}
+
+#[cfg(test)]
+fn do_test_queued_contribution_does_not_rbf_counterparty_splice(
+	contribute_only_to_own_splices: bool,
+) {
+	// Node 1 queues a contribution while node 0's splice, which node 1 has no part in, waits to
+	// lock. By default it may RBF node 0's splice; with the setting it waits for the lock and
+	// splices on its own.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_config.contribute_only_to_own_splices = contribute_only_to_own_splices;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (splice_tx, new_funding_script) =
+		splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+
+	let rbf_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 + 25);
+	let template = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
+	if !contribute_only_to_own_splices {
+		assert_eq!(template.min_rbf_feerate(), Some(rbf_feerate));
+		do_initiate_splice_in(&nodes[1], &nodes[0], channel_id, added_value);
+		let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+		nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+		let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+		nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxInitRbf, node_id_0);
+		return;
+	}
+
+	assert!(template.min_rbf_feerate().is_none());
+	let wallet_1 = WalletSync::new(Arc::clone(&nodes[1].wallet_source), nodes[1].logger);
+	let node_1_funding_contribution =
+		template.splice_in_sync(added_value, rbf_feerate, FeeRate::MAX, &wallet_1).unwrap();
+	nodes[1]
+		.node
+		.funding_contributed(&channel_id, &node_id_0, node_1_funding_contribution.clone(), None)
+		.unwrap();
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Node 0 bumps its splice, and node 1 adds nothing to the bump.
+	let rbf_contribution = do_initiate_rbf_splice_in(&nodes[0], &nodes[1], channel_id, rbf_feerate);
+	let tx_ack_rbf = complete_rbf_handshake(&nodes[0], &nodes[1]);
+	assert_eq!(tx_ack_rbf.funding_output_contribution, None);
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		rbf_contribution,
+		new_funding_script,
+	);
+	let (rbf_tx, splice_locked) = sign_interactive_funding_tx(
+		SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]).replacing(splice_tx.compute_txid()),
+	);
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+
+	let locked = lock_rbf_splice_after_blocks(
+		&nodes[0],
+		&nodes[1],
+		&rbf_tx,
+		ANTI_REORG_DELAY - 1,
+		&[splice_tx.compute_txid()],
+	);
+	let stfu_1 = match locked.stfu {
+		Some(MessageSendEvent::SendStfu { msg, .. }) => msg,
+		other => panic!("Expected node 1 to start its own splice, got {:?}", other),
+	};
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let splice_init = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceInit, node_id_0);
+	assert_eq!(
+		splice_init.funding_contribution_satoshis,
+		node_1_funding_contribution.net_value().to_sat()
+	);
+	nodes[1].node.get_and_clear_pending_msg_events();
 }
 
 #[test]

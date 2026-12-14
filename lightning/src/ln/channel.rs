@@ -13646,6 +13646,8 @@ where
 		let (min_rbf_feerate, prior_contribution) = if self.is_rbf_compatible().is_err() {
 			// The pending splice may never be replaced.
 			(None, None)
+		} else if self.rbf_would_join_counterparty_splice() {
+			(None, None)
 		} else if self.pending_splice.as_ref().is_some_and(|pending_splice| {
 			pending_splice.has_confirmed_candidate()
 				|| pending_splice.received_funding_txid.is_some()
@@ -13722,6 +13724,15 @@ where
 		Ok(())
 	}
 
+	/// Whether [`ChannelConfig::contribute_only_to_own_splices`] keeps us out of the pending splice.
+	fn rbf_would_join_counterparty_splice(&self) -> bool {
+		self.context.config.options.contribute_only_to_own_splices
+			&& self
+				.pending_splice
+				.as_ref()
+				.is_some_and(|pending_splice| pending_splice.latest_contribution().is_none())
+	}
+
 	/// Whether a committed-but-not-yet-negotiating contribution can replace the pending candidate
 	/// via RBF, rather than having to wait for that candidate to lock. Used to classify a queued
 	/// contribution's status while it awaits quiescence.
@@ -13730,7 +13741,7 @@ where
 			Some(pending_splice) => pending_splice,
 			None => return false,
 		};
-		if self.is_rbf_compatible().is_err() {
+		if self.is_rbf_compatible().is_err() || self.rbf_would_join_counterparty_splice() {
 			return false;
 		}
 		if pending_splice.has_confirmed_candidate()
@@ -13755,6 +13766,12 @@ where
 
 	fn can_initiate_rbf(&self) -> Result<FeeRate, String> {
 		self.is_rbf_compatible()?;
+		if self.rbf_would_join_counterparty_splice() {
+			return Err(format!(
+				"Channel {} has a pending splice only the counterparty contributes to, cannot RBF",
+				self.context.channel_id(),
+			));
+		}
 
 		let pending_splice = match &self.pending_splice {
 			Some(pending_splice) => pending_splice,
@@ -14371,6 +14388,12 @@ where
 				);
 			})
 			.ok();
+
+		let fresh_counterparty_splice = self.pending_splice.is_none()
+			&& self.context.config.options.contribute_only_to_own_splices;
+		if fresh_counterparty_splice || self.rbf_would_join_counterparty_splice() {
+			return Ok((None, spliceable_balance));
+		}
 
 		let net_value = match spliceable_balance.and_then(|_| self.queued_funding_contribution()) {
 			Some(c) => {

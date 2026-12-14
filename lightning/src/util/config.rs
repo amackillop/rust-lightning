@@ -671,6 +671,18 @@ pub struct ChannelConfig {
 	///
 	/// Default value: `6`
 	pub outbound_splice_min_depth: u32,
+	/// If set, a splice contribution we queue with [`ChannelManager::funding_contributed`] joins
+	/// only a splice we initiate. While the counterparty's splice is negotiated or pending, the
+	/// contribution is neither added to it as the acceptor, nor made into an RBF of it, and the
+	/// counterparty's feerate never makes us abort it. The contribution stays queued and starts a
+	/// splice of its own once the counterparty's splice locks.
+	///
+	/// A contribution of ours that a splice already carries is still carried into each RBF of it.
+	///
+	/// Default value: `false`
+	///
+	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+	pub contribute_only_to_own_splices: bool,
 }
 
 impl ChannelConfig {
@@ -704,6 +716,9 @@ impl ChannelConfig {
 		if let Some(outbound_splice_min_depth) = update.outbound_splice_min_depth {
 			self.outbound_splice_min_depth = outbound_splice_min_depth;
 		}
+		if let Some(contribute_only_to_own_splices) = update.contribute_only_to_own_splices {
+			self.contribute_only_to_own_splices = contribute_only_to_own_splices;
+		}
 	}
 }
 
@@ -719,6 +734,7 @@ impl Default for ChannelConfig {
 			accept_underpaying_htlcs: false,
 			inbound_splice_min_depth: 6,
 			outbound_splice_min_depth: 6,
+			contribute_only_to_own_splices: false,
 		}
 	}
 }
@@ -742,6 +758,7 @@ impl crate::util::ser::Writeable for ChannelConfig {
 			(10, self.force_close_avoidance_max_fee_satoshis, required),
 			(13, self.inbound_splice_min_depth, required),
 			(15, self.outbound_splice_min_depth, required),
+			(1_000_003, self.contribute_only_to_own_splices, (default_value, false)), // Fork type; renumber when upstreamed
 		});
 		Ok(())
 	}
@@ -758,6 +775,7 @@ impl crate::util::ser::Readable for ChannelConfig {
 		let mut force_close_avoidance_max_fee_satoshis = 1000;
 		let mut inbound_splice_min_depth = 6;
 		let mut outbound_splice_min_depth = 6;
+		let mut contribute_only_to_own_splices = false;
 		read_tlv_fields!(reader, {
 			(0, forwarding_fee_proportional_millionths, required),
 			(1, accept_underpaying_htlcs, (default_value, false)),
@@ -769,6 +787,7 @@ impl crate::util::ser::Readable for ChannelConfig {
 			(10, force_close_avoidance_max_fee_satoshis, required),
 			(13, inbound_splice_min_depth, (default_value, 6u32)),
 			(15, outbound_splice_min_depth, (default_value, 6u32)),
+			(1_000_003, contribute_only_to_own_splices, (default_value, false)), // Fork type; renumber when upstreamed
 		});
 		let max_dust_htlc_fixed_limit = max_dust_htlc_exposure_msat.unwrap_or(5_000_000);
 		let max_dust_htlc_exposure_msat = max_dust_htlc_exposure_enum
@@ -782,6 +801,7 @@ impl crate::util::ser::Readable for ChannelConfig {
 			force_close_avoidance_max_fee_satoshis,
 			inbound_splice_min_depth,
 			outbound_splice_min_depth,
+			contribute_only_to_own_splices,
 		})
 	}
 }
@@ -821,6 +841,10 @@ pub struct ChannelConfigUpdate {
 	/// splice which we contribute inputs or outputs to. See
 	/// [`ChannelConfig::outbound_splice_min_depth`].
 	pub outbound_splice_min_depth: Option<u32>,
+
+	/// Whether a splice contribution we queue joins only a splice we initiate. See
+	/// [`ChannelConfig::contribute_only_to_own_splices`].
+	pub contribute_only_to_own_splices: Option<bool>,
 }
 
 impl From<ChannelConfig> for ChannelConfigUpdate {
@@ -838,6 +862,7 @@ impl From<ChannelConfig> for ChannelConfigUpdate {
 			accept_underpaying_htlcs: Some(config.accept_underpaying_htlcs),
 			inbound_splice_min_depth: Some(config.inbound_splice_min_depth),
 			outbound_splice_min_depth: Some(config.outbound_splice_min_depth),
+			contribute_only_to_own_splices: Some(config.contribute_only_to_own_splices),
 		}
 	}
 }
@@ -885,6 +910,7 @@ impl crate::util::ser::Writeable for LegacyChannelConfig {
 			(13, self.options.inbound_splice_min_depth, (default_value, 6u32)),
 			(15, self.options.outbound_splice_min_depth, (default_value, 6u32)),
 			(1_000_001, self.options.accept_underpaying_htlcs, (default_value, false)), // Fork type; renumber when upstreamed
+			(1_000_003, self.options.contribute_only_to_own_splices, (default_value, false)), // Fork type; renumber when upstreamed
 		});
 		Ok(())
 	}
@@ -903,6 +929,7 @@ impl crate::util::ser::Readable for LegacyChannelConfig {
 		let mut inbound_splice_min_depth = 6;
 		let mut outbound_splice_min_depth = 6;
 		let mut accept_underpaying_htlcs = false;
+		let mut contribute_only_to_own_splices = false;
 		read_tlv_fields!(reader, {
 			(0, forwarding_fee_proportional_millionths, required),
 			// Has always been written, but became optionally read in 0.0.116
@@ -916,6 +943,7 @@ impl crate::util::ser::Readable for LegacyChannelConfig {
 			(13, inbound_splice_min_depth, (default_value, 6u32)),
 			(15, outbound_splice_min_depth, (default_value, 6u32)),
 			(1_000_001, accept_underpaying_htlcs, (default_value, false)), // Fork type; renumber when upstreamed
+			(1_000_003, contribute_only_to_own_splices, (default_value, false)), // Fork type; renumber when upstreamed
 		});
 		let max_dust_htlc_exposure_msat_fixed_limit =
 			max_dust_htlc_exposure_msat_fixed_limit.unwrap_or(5_000_000);
@@ -932,6 +960,7 @@ impl crate::util::ser::Readable for LegacyChannelConfig {
 				accept_underpaying_htlcs,
 				inbound_splice_min_depth,
 				outbound_splice_min_depth,
+				contribute_only_to_own_splices,
 			},
 			announce_for_forwarding,
 			commit_upfront_shutdown_pubkey,

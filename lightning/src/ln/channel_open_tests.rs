@@ -1248,6 +1248,7 @@ pub fn test_accept_inbound_channel_config_override() {
 			accept_underpaying_htlcs: None,
 			inbound_splice_min_depth: None,
 			outbound_splice_min_depth: None,
+			contribute_only_to_own_splices: None,
 		}),
 	};
 	let events = nodes[1].node.get_and_clear_pending_events();

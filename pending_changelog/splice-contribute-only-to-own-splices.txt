@@ -1,0 +1,7 @@
+# API Updates
+
+ * `ChannelConfig` and `ChannelConfigUpdate` have a new field, `contribute_only_to_own_splices`,
+   off by default. When set, a contribution queued with `ChannelManager::funding_contributed` is
+   not added to a splice that only the counterparty contributes to, nor does the counterparty's
+   feerate make us abort that splice; the contribution starts a splice of our own once the
+   counterparty's locks.
