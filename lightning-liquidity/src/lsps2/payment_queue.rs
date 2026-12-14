@@ -9,16 +9,27 @@
 
 use alloc::vec::Vec;
 
+use lightning::events::InboundHTLCLocator;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channelmanager::InterceptId;
 use lightning_types::payment::PaymentHash;
 
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::{Hash, HashEngine};
+
 /// Holds payments with the corresponding HTLCs until it is possible to pay the fee.
 /// When the fee is successfully paid with a forwarded payment, the queue should be consumed and the
 /// remaining payments forwarded.
+///
+/// Also tracks the forwards that paid a part of the fee so far.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct PaymentQueue {
 	payments: Vec<PaymentQueueEntry>,
+	/// The forwards whose skimmed fees count towards the opening fee, including those of payments
+	/// that failed in part.
+	credited_forwards: Vec<CreditedForward>,
+	/// HTLCs forwarded for fee payments that have since failed, which may still be claimed.
+	awaiting_claim_htlcs: Vec<InterceptId>,
 }
 
 impl PaymentQueueEntry {
@@ -29,7 +40,11 @@ impl PaymentQueueEntry {
 
 impl PaymentQueue {
 	pub(crate) fn new() -> PaymentQueue {
-		PaymentQueue { payments: Vec::new() }
+		PaymentQueue {
+			payments: Vec::new(),
+			credited_forwards: Vec::new(),
+			awaiting_claim_htlcs: Vec::new(),
+		}
 	}
 
 	fn payment_status(entry: &PaymentQueueEntry) -> (u64, usize) {
@@ -113,10 +128,94 @@ impl PaymentQueue {
 		});
 		changed
 	}
+
+	/// Credits the fee skimmed from a forward, unless the forward was credited already or can't be
+	/// identified.
+	pub(crate) fn credit_forward(
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
+	) {
+		// The same forward may be reported both with and without the fee that was skimmed from
+		// it, so a report without one must not keep the fee from being credited.
+		if skimmed_fee_msat == 0 {
+			return;
+		}
+		let Some(forward_id) = CreditedForward::forward_id(prev_htlcs) else { return };
+		if self.credited_forwards.iter().any(|forward| forward.forward_id == forward_id) {
+			return;
+		}
+		self.credited_forwards.push(CreditedForward { forward_id, skimmed_fee_msat });
+	}
+
+	/// The part of the opening fee that has been collected so far.
+	pub(crate) fn collected_fee_msat(&self) -> u64 {
+		self.credited_forwards
+			.iter()
+			.fold(0, |total, forward| total.saturating_add(forward.skimmed_fee_msat))
+	}
+
+	/// Records HTLCs forwarded for a fee payment that has failed, which may still be claimed.
+	pub(crate) fn await_claims(&mut self, htlcs: impl IntoIterator<Item = InterceptId>) {
+		for htlc in htlcs {
+			if !self.awaiting_claim_htlcs.contains(&htlc) {
+				self.awaiting_claim_htlcs.push(htlc);
+			}
+		}
+	}
+
+	/// Stops awaiting claims of `htlcs`, once they are claimed or failed. Returns whether any was
+	/// awaited.
+	pub(crate) fn forget_awaited(&mut self, htlcs: &[InterceptId]) -> bool {
+		let len_before = self.awaiting_claim_htlcs.len();
+		self.awaiting_claim_htlcs.retain(|htlc| !htlcs.contains(htlc));
+		self.awaiting_claim_htlcs.len() != len_before
+	}
+
+	/// HTLCs forwarded for fee payments that have since failed, which may still be claimed.
+	pub(crate) fn awaiting_claim_htlcs(&self) -> &[InterceptId] {
+		&self.awaiting_claim_htlcs
+	}
 }
 
 impl_writeable_tlv_based!(PaymentQueue, {
 	(0, payments, optional_vec),
+	(1, credited_forwards, optional_vec),
+	(1_000_001, awaiting_claim_htlcs, optional_vec), // Fork type; renumber when upstreamed
+});
+
+/// A forward whose skimmed fee counts towards the opening fee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreditedForward {
+	/// A hash over the inbound HTLCs of the forward, identifying it.
+	forward_id: [u8; 32],
+	skimmed_fee_msat: u64,
+}
+
+impl CreditedForward {
+	/// Returns `None` for forwards reported by events serialized by LDK versions prior to 0.3, as
+	/// these don't provide HTLC IDs.
+	fn forward_id(prev_htlcs: &[InboundHTLCLocator]) -> Option<[u8; 32]> {
+		if prev_htlcs.is_empty() {
+			return None;
+		}
+		let mut htlcs = prev_htlcs
+			.iter()
+			.map(|htlc| htlc.htlc_id.map(|htlc_id| (htlc.channel_id.0, htlc_id)))
+			.collect::<Option<Vec<_>>>()?;
+		// Trampoline forwards may have several inbound HTLCs, which identify the forward
+		// independently of the order they are reported in.
+		htlcs.sort_unstable();
+		let mut engine = Sha256::engine();
+		for (channel_id, htlc_id) in htlcs {
+			engine.input(&channel_id);
+			engine.input(&htlc_id.to_be_bytes());
+		}
+		Some(Sha256::from_engine(engine).to_byte_array())
+	}
+}
+
+impl_writeable_tlv_based!(CreditedForward, {
+	(0, forward_id, required),
+	(2, skimmed_fee_msat, required),
 });
 
 #[derive(Clone, PartialEq, Eq, Debug)]
