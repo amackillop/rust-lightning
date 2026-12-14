@@ -34,6 +34,7 @@ use crate::util::config::{
 	ChannelConfigOverrides, ChannelConfigUpdate, ChannelHandshakeConfigUpdate, UserConfig,
 };
 use crate::util::errors::APIError;
+use crate::util::ser::Writeable;
 use crate::util::test_utils::{self, TestLogger};
 
 use bitcoin::constants::ChainHash;
@@ -133,10 +134,15 @@ fn test_0conf_limiting() {
 	nodes[1].node.handle_open_channel(last_random_pk, &open_channel_msg);
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			match nodes[1].node.accept_inbound_channel(
 				&temporary_channel_id,
 				&last_random_pk,
+				*inbound_channel_request_counter,
 				23,
 				None,
 			) {
@@ -158,12 +164,17 @@ fn test_0conf_limiting() {
 	nodes[1].node.handle_open_channel(last_random_pk, &open_channel_msg);
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&last_random_pk,
+					*inbound_channel_request_counter,
 					23,
 					TrustedChannelFeatures::ZeroConf,
 					None,
@@ -228,10 +239,15 @@ fn test_unfunded_channel_peer_limit_multiple_requests() {
 	// we're already at the limit of peers with unfunded channels.
 	for event in events {
 		match event {
-			Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				ref inbound_channel_request_counter,
+				..
+			} => {
 				match nodes[1].node.accept_inbound_channel(
 					&temporary_channel_id,
 					&last_random_pk,
+					*inbound_channel_request_counter,
 					23,
 					None,
 				) {
@@ -341,9 +357,19 @@ fn do_test_manual_inbound_accept_with_override(
 	nodes[2].node.handle_open_channel(node_a, &open_channel_msg);
 	let events = nodes[2].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => nodes[2]
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => nodes[2]
 			.node
-			.accept_inbound_channel(&temporary_channel_id, &node_a, 23, config_overrides)
+			.accept_inbound_channel(
+				&temporary_channel_id,
+				&node_a,
+				*inbound_channel_request_counter,
+				23,
+				config_overrides,
+			)
 			.unwrap(),
 		_ => panic!("Unexpected event"),
 	}
@@ -604,10 +630,14 @@ pub fn test_insane_channel_opens() {
 			let events = nodes[1].node.get_and_clear_pending_events();
 			match events[0] {
 				Event::OpenChannelRequest {
-					temporary_channel_id, counterparty_node_id, ..
+					temporary_channel_id,
+					counterparty_node_id,
+					ref inbound_channel_request_counter,
+					..
 				} => match nodes[1].node.accept_inbound_channel(
 					&temporary_channel_id,
 					&counterparty_node_id,
+					*inbound_channel_request_counter,
 					42,
 					None,
 				) {
@@ -729,10 +759,15 @@ fn test_insane_zero_fee_channel_open() {
 
 			let events = nodes[1].node.get_and_clear_pending_events();
 			match events[0] {
-				Event::OpenChannelRequest { temporary_channel_id, .. } => {
+				Event::OpenChannelRequest {
+					temporary_channel_id,
+					ref inbound_channel_request_counter,
+					..
+				} => {
 					match nodes[1].node.accept_inbound_channel(
 						&temporary_channel_id,
 						&nodes[0].node.get_our_node_id(),
+						*inbound_channel_request_counter,
 						23,
 						None,
 					) {
@@ -1006,11 +1041,18 @@ pub fn bolt2_open_channel_sane_dust_limit() {
 	nodes[1].node.handle_open_channel(node_a_id, &node0_to_1_send_open_channel);
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => match nodes
-			[1]
-		.node
-		.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 42, None)
-		{
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			ref inbound_channel_request_counter,
+			..
+		} => match nodes[1].node.accept_inbound_channel(
+			&temporary_channel_id,
+			&counterparty_node_id,
+			*inbound_channel_request_counter,
+			42,
+			None,
+		) {
 			Err(APIError::ChannelUnavailable { err }) => assert_eq!(
 				err,
 				"dust_limit_satoshis (10001) is greater than the implementation limit (10000)"
@@ -1210,11 +1252,21 @@ pub fn test_accept_inbound_channel_config_override() {
 	};
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			let config = Some(config_overrides);
 			nodes[1]
 				.node
-				.accept_inbound_channel(&temporary_channel_id, &node_a_id, 23, config)
+				.accept_inbound_channel(
+					&temporary_channel_id,
+					&node_a_id,
+					*inbound_channel_request_counter,
+					23,
+					config,
+				)
 				.unwrap();
 		},
 		_ => panic!("Unexpected event"),
@@ -1330,6 +1382,72 @@ pub fn test_reject_inbound_channel_request() {
 }
 
 #[xtest(feature = "_externalize_tests")]
+pub fn test_inbound_channel_request_counter_ties_accept_to_event() {
+	// A peer may withdraw an inbound channel request (e.g. with an `error` message) and re-use
+	// its `temporary_channel_id` for a different request while the event for the withdrawn
+	// request is still pending. Test that the counter handed out in `OpenChannelRequest` ties an
+	// accept to the exact request the event was generated for, so the new request cannot be
+	// accepted in response to the stale event.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	nodes[0].node.create_channel(node_b_id, 100_000, 0, 42, None, None).unwrap();
+	let mut open_channel_msg =
+		get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	let temporary_channel_id = open_channel_msg.common_fields.temporary_channel_id;
+
+	nodes[1].node.handle_open_channel(node_a_id, &open_channel_msg);
+	let first_counter = match nodes[1].node.get_and_clear_pending_events().pop().unwrap() {
+		Event::OpenChannelRequest { inbound_channel_request_counter, .. } => {
+			inbound_channel_request_counter
+		},
+		_ => panic!("Unexpected event"),
+	};
+
+	// The peer withdraws its request, then re-uses the `temporary_channel_id` for a request
+	// describing a different channel.
+	let error_msg = ErrorMessage { channel_id: temporary_channel_id, data: String::new() };
+	nodes[1].node.handle_error(node_a_id, &error_msg);
+	open_channel_msg.common_fields.funding_satoshis *= 2;
+	nodes[1].node.handle_open_channel(node_a_id, &open_channel_msg);
+	let second_counter = match nodes[1].node.get_and_clear_pending_events().pop().unwrap() {
+		Event::OpenChannelRequest { inbound_channel_request_counter, .. } => {
+			inbound_channel_request_counter
+		},
+		_ => panic!("Unexpected event"),
+	};
+	assert_ne!(first_counter, second_counter);
+
+	// Responding to the withdrawn request's event must fail, without dropping the new request
+	// that now occupies the `temporary_channel_id`.
+	match nodes[1].node.accept_inbound_channel(
+		&temporary_channel_id,
+		&node_a_id,
+		first_counter,
+		42,
+		None,
+	) {
+		Err(APIError::APIMisuseError { err }) => {
+			assert_eq!(err, "No such channel awaiting to be accepted.");
+		},
+		Ok(_) => panic!("The withdrawn request's event must not accept the new request"),
+		Err(e) => panic!("Unexpected Error: {:?}", e),
+	}
+
+	// The new request is accepted under the counter its own event was generated with.
+	nodes[1]
+		.node
+		.accept_inbound_channel(&temporary_channel_id, &node_a_id, second_counter, 42, None)
+		.unwrap();
+	get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+}
+
+#[xtest(feature = "_externalize_tests")]
 pub fn test_can_not_accept_inbound_channel_twice() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
@@ -1346,13 +1464,28 @@ pub fn test_can_not_accept_inbound_channel_twice() {
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
-				.accept_inbound_channel(&temporary_channel_id, &node_a_id, 0, None)
+				.accept_inbound_channel(
+					&temporary_channel_id,
+					&node_a_id,
+					*inbound_channel_request_counter,
+					0,
+					None,
+				)
 				.unwrap();
-			let api_res =
-				nodes[1].node.accept_inbound_channel(&temporary_channel_id, &node_a_id, 0, None);
+			let api_res = nodes[1].node.accept_inbound_channel(
+				&temporary_channel_id,
+				&node_a_id,
+				*inbound_channel_request_counter,
+				0,
+				None,
+			);
 			match api_res {
 				Err(APIError::APIMisuseError { err }) => {
 					assert_eq!(err, "No such channel awaiting to be accepted.");
@@ -1386,7 +1519,7 @@ pub fn test_can_not_accept_unknown_inbound_channel() {
 	let node_b_id = nodes[1].node.get_our_node_id();
 
 	let unknown_channel_id = ChannelId::new_zero();
-	let api_res = nodes[0].node.accept_inbound_channel(&unknown_channel_id, &node_b_id, 0, None);
+	let api_res = nodes[0].node.accept_inbound_channel(&unknown_channel_id, &node_b_id, 0, 0, None);
 	match api_res {
 		Err(APIError::APIMisuseError { err }) => {
 			assert_eq!(err, "No such channel awaiting to be accepted.");
@@ -1541,12 +1674,15 @@ pub fn test_stale_inbound_request_does_not_replace_funded_channel() {
 	let mut open_b = open_a.clone();
 	open_b.common_fields.temporary_channel_id = funded_id;
 	nodes[1].node.handle_open_channel(attacker_id, &open_b);
-	match nodes[1].node.get_and_clear_pending_events().pop().unwrap() {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+	let stale_request_counter = match nodes[1].node.get_and_clear_pending_events().pop().unwrap() {
+		Event::OpenChannelRequest {
+			temporary_channel_id, inbound_channel_request_counter, ..
+		} => {
 			assert_eq!(temporary_channel_id, funded_id);
+			inbound_channel_request_counter
 		},
 		_ => panic!("Unexpected event"),
-	}
+	};
 
 	// Fund channel A, taking over the ID the still-pending request was queued under.
 	nodes[1].node.handle_funding_created(attacker_id, &funding_created);
@@ -1568,7 +1704,13 @@ pub fn test_stale_inbound_request_does_not_replace_funded_channel() {
 	assert!(original.funding_txo.is_some());
 
 	// Accepting the stale request must fail without discarding A's state.
-	match nodes[1].node.accept_inbound_channel(&funded_id, &attacker_id, 43, None) {
+	match nodes[1].node.accept_inbound_channel(
+		&funded_id,
+		&attacker_id,
+		stale_request_counter,
+		43,
+		None,
+	) {
 		Err(APIError::ChannelUnavailable { .. }) => {},
 		Ok(_) => panic!("Accepting a colliding inbound request must fail"),
 		Err(e) => panic!("Unexpected Error: {:?}", e),
@@ -1888,6 +2030,98 @@ pub fn test_invalid_funding_tx() {
 	};
 	check_spends!(spend_tx, tx);
 	mine_transaction(&nodes[1], &spend_tx);
+}
+
+#[xtest(feature = "_externalize_tests")]
+pub fn test_invalid_funding_tx_spend_with_many_outputs() {
+	// If our counterparty gives us a funding outpoint which doesn't pay to our funding script,
+	// they can spend it with any transaction they like. If such a transaction looks like a
+	// commitment transaction, we watch all of its outputs, including any at an index which
+	// doesn't fit in an `OutPoint`, which previously panicked when registering them with the
+	// `chain::Filter` on reload. Such outputs should be skipped when loading the monitor
+	// instead.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister, new_chain_monitor, node_b_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	nodes[0].node.create_channel(node_b_id, 100_000, 10_000, 42, None, None).unwrap();
+	let open_channel_msg = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	handle_and_accept_open_channel(&nodes[1], node_a_id, &open_channel_msg);
+	nodes[0].node.handle_accept_channel(
+		node_b_id,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id),
+	);
+
+	let (temporary_channel_id, mut tx, _) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100_000, 42);
+
+	// Make the confirmed funding transaction pay to a script our counterparty can spend alone.
+	let wit_program_script: ScriptBuf =
+		channelmonitor::deliberately_bogus_accepted_htlc_witness_program().into();
+	for output in tx.output.iter_mut() {
+		output.script_pubkey = ScriptBuf::new_p2wsh(&wit_program_script.wscript_hash());
+	}
+
+	nodes[0]
+		.node
+		.funding_transaction_generated_unchecked(temporary_channel_id, node_b_id, tx.clone(), 0)
+		.unwrap();
+	nodes[1].node.handle_funding_created(
+		node_a_id,
+		&get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id),
+	);
+	check_added_monitors(&nodes[1], 1);
+	let chan_id = expect_channel_pending_event(&nodes[1], &node_a_id);
+	nodes[0].node.handle_funding_signed(
+		node_b_id,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_a_id),
+	);
+	check_added_monitors(&nodes[0], 1);
+	expect_channel_pending_event(&nodes[0], &node_b_id);
+
+	let expected_err = "funding tx had wrong script/value or output index";
+	confirm_transaction_at(&nodes[1], &tx, 1);
+
+	let reason = ClosureReason::ProcessingError { err: expected_err.to_string() };
+	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100_000);
+
+	// Now confirm a spend of the (bogus) funding transaction which has the `nSequence` and
+	// `nLockTime` of a commitment transaction and one more output than an `OutPoint` can index.
+	let spend_tx = Transaction {
+		version: Version::TWO,
+		lock_time: LockTime::from_consensus(0x2000_0000),
+		input: vec![TxIn {
+			previous_output: BitcoinOutPoint { txid: tx.compute_txid(), vout: 0 },
+			script_sig: ScriptBuf::new(),
+			sequence: Sequence(0x8000_0000),
+			witness: Witness::from_slice(
+				&channelmonitor::deliberately_bogus_accepted_htlc_witness(),
+			),
+		}],
+		output: vec![
+			TxOut { value: Amount::from_sat(1), script_pubkey: ScriptBuf::new() };
+			u16::MAX as usize + 2
+		],
+	};
+	check_spends!(spend_tx, tx; allow_nonstandard: true);
+	mine_transaction(&nodes[1], &spend_tx);
+
+	let spend_txid = spend_tx.compute_txid();
+	assert!(get_monitor!(nodes[1], chan_id)
+		.get_outputs_to_watch()
+		.iter()
+		.any(|(txid, _)| *txid == spend_txid));
+
+	// Reloading the node registers the monitor's watched outputs with the `chain::Filter`, which
+	// is where we previously panicked on the out-of-range indices.
+	let node_b_ser = nodes[1].node.encode();
+	let mon_ser = get_monitor!(nodes[1], chan_id).encode();
+	reload_node!(nodes[1], node_b_ser, &[&mon_ser], persister, new_chain_monitor, node_b_reload);
 }
 
 #[xtest(feature = "_externalize_tests")]
@@ -2520,9 +2754,18 @@ pub fn test_accept_inbound_channel_errors_queued() {
 	nodes[1].node.handle_open_channel(node_a_id, &open_channel_msg);
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
-			match nodes[1].node.accept_inbound_channel(&temporary_channel_id, &node_a_id, 23, None)
-			{
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
+			match nodes[1].node.accept_inbound_channel(
+				&temporary_channel_id,
+				&node_a_id,
+				*inbound_channel_request_counter,
+				23,
+				None,
+			) {
 				Err(APIError::ChannelUnavailable { err: _ }) => (),
 				_ => panic!(),
 			}
@@ -2779,12 +3022,17 @@ fn test_holder_selected_0reserve_on_legacy_channel_is_not_allowed() {
 	nodes[1].node.handle_open_channel(node_a_id, &open_channel_msg_0reserve);
 	let events = nodes[1].node.get_and_clear_pending_events();
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			let error = nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					42,
 					TrustedChannelFeatures::ZeroReserve,
 					None,

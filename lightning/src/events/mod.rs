@@ -899,6 +899,10 @@ pub enum PaymentFailureReason {
 	/// your router.
 	UnexpectedError,
 	/// An invoice was received that required unknown features.
+	///
+	/// Also used when an invoice contains TLV records with a type above the experimental invoice
+	/// range, which are valid per the spec but unknown to this version of LDK, and are refused
+	/// for payment.
 	UnknownRequiredFeatures,
 	/// A [`Bolt12Invoice`] was not received in a reasonable amount of time.
 	InvoiceRequestExpired,
@@ -1926,6 +1930,18 @@ pub enum Event {
 		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
 		/// [`ChannelManager::force_close_broadcasting_latest_txn`]: crate::ln::channelmanager::ChannelManager::force_close_broadcasting_latest_txn
 		counterparty_node_id: PublicKey,
+		/// A counter that identifies this specific inbound channel request.
+		///
+		/// A counterparty may withdraw a channel request (e.g. by sending an `error` message for
+		/// it) and re-use its `temporary_channel_id` for a different request while the
+		/// [`Event::OpenChannelRequest`] for the withdrawn request is still pending. The counter
+		/// ties a response to the exact request this event was generated for: when responding to
+		/// the request, the `inbound_channel_request_counter` must be passed back to the
+		/// `ChannelManager` through [`ChannelManager::accept_inbound_channel`] verbatim,
+		/// unmodified. Accepting with any other value will fail.
+		///
+		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
+		inbound_channel_request_counter: u64,
 		/// The channel value of the requested channel.
 		funding_satoshis: u64,
 		/// If `channel_negotiation_type` is `InboundChannelFunds::DualFunded`, this indicates that the peer wishes to

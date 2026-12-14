@@ -700,7 +700,12 @@ where
 		let monitor_states = self.monitors.read().unwrap();
 		for (_, monitor_state) in monitor_states.iter().filter(|(channel_id, _)| {
 			for chan in ignored_channels {
-				if chan.channel_id == **channel_id {
+				// Until a V1-established channel is funded, its `channel_id` is a temporary ID
+				// chosen by its opener, which is only unique among that peer's still-open
+				// channels and can thus collide with the ID of an unrelated (e.g. closed)
+				// channel's monitor. A channel which hasn't been funded has no
+				// `ChannelMonitor` yet, so it can never legitimately cause us to skip one.
+				if chan.funding_txo.is_some() && chan.channel_id == **channel_id {
 					return false;
 				}
 			}
@@ -764,6 +769,19 @@ where
 	#[cfg(any(test, feature = "_test_utils"))]
 	pub fn remove_monitor(&self, channel_id: &ChannelId) -> ChannelMonitor<ChannelSigner> {
 		self.monitors.write().unwrap().remove(channel_id).unwrap().monitor
+	}
+
+	/// Returns whether a [`MonitorEvent::Completed`] for the given channel is still queued for
+	/// delivery to the [`ChannelManager`] in [`Self::pending_monitor_events`].
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	fn has_pending_completed_event(&self, channel_id: &ChannelId) -> bool {
+		self.pending_monitor_events.lock().unwrap().iter().any(
+			|(_, event_channel_id, events, _)| {
+				event_channel_id == channel_id
+					&& events.iter().any(|event| matches!(event, MonitorEvent::Completed { .. }))
+			},
+		)
 	}
 
 	/// Indicates the persistence of a [`ChannelMonitor`] has completed after
@@ -977,6 +995,21 @@ where
 		if have_monitors_to_prune {
 			let mut monitors = self.monitors.write().unwrap();
 			monitors.retain(|_channel_id, monitor_holder| {
+				// The `ChannelManager` tracks a `ChannelMonitorUpdate` as in-flight until it has
+				// handled the `MonitorEvent::Completed` for it, which we can only generate while
+				// we still hold the monitor, in `channel_monitor_updated` or when applying a
+				// post-close update whose persistence the `Persist` implementation completed
+				// synchronously. Archiving a monitor with in-flight updates would leave the
+				// `ChannelManager` with in-flight updates for a monitor that no longer exists,
+				// which is not allowed on restart, so we hold the monitor until all its updates
+				// are fully persisted and the corresponding events have been delivered.
+				let pending_monitor_updates =
+					monitor_holder.pending_monitor_updates.lock().unwrap();
+				if monitor_holder.has_pending_updates(&pending_monitor_updates)
+					|| self.has_pending_completed_event(&monitor_holder.monitor.channel_id())
+				{
+					return true;
+				}
 				let logger = WithChannelMonitor::from(&self.logger, &monitor_holder.monitor, None);
 				let (is_fully_resolved, _) =
 					monitor_holder.monitor.check_and_update_full_resolution_status(&logger);
@@ -1205,32 +1238,22 @@ where
 				);
 
 				let update_id = update.update_id;
-				let persist_res = if update_res.is_err() {
-					// Even if updating the monitor returns an error, the monitor's state will
-					// still be changed. Therefore, we should persist the updated monitor despite the error.
-					// We don't want to persist a `monitor_update` which results in a failure to apply later
-					// while reading `channel_monitor` with updates from storage. Instead, we should persist
-					// the entire `channel_monitor` here.
-					log_warn!(logger, "Failed to update ChannelMonitor. Going ahead and persisting the entire ChannelMonitor");
-					self.persister.update_persisted_channel(
-						monitor.persistence_key(),
-						None,
-						monitor,
-					)
-				} else {
-					self.persister.update_persisted_channel(
-						monitor.persistence_key(),
-						Some(update),
-						monitor,
-					)
-				};
+				// The update may have been `Err`ed because the channel is closed, but it was
+				// still applied to the in-memory monitor, so persist it like any other update.
+				if update_res.is_err() {
+					log_info!(
+						logger,
+						"Failed to update ChannelMonitor, likely due to the channel being closed already"
+					);
+				}
+				let persist_res = self.persister.update_persisted_channel(
+					monitor.persistence_key(),
+					Some(update),
+					monitor,
+				);
 				match persist_res {
 					ChannelMonitorUpdateStatus::InProgress => {
-						// If the update was refused by the `ChannelMonitor`, then it was not individually
-						// persisted and it will never be marked as completed via `channel_monitor_updated`.
-						if update_res.is_ok() {
-							pending_monitor_updates.push(update_id);
-						}
+						pending_monitor_updates.push(update_id);
 						log_debug!(
 							logger,
 							"Persistence of ChannelMonitorUpdate id {:?} in progress",

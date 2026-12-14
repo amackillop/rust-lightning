@@ -12,7 +12,7 @@
 //! Further functional tests which test blockchain reorganizations.
 
 use crate::sign::{ecdsa::EcdsaChannelSigner, OutputSpender, SignerProvider, SpendableOutputDescriptor};
-use crate::chain::{BlockLocator, Watch};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Watch};
 use crate::chain::channelmonitor::{Balance, BalanceSource, ChannelMonitor, ChannelMonitorUpdateStep, HolderCommitmentTransactionBalance, ANTI_REORG_DELAY, ARCHIVAL_DELAY_BLOCKS, COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::chain::transaction::OutPoint;
 use crate::chain::chaininterface::{ConfirmationTarget, LowerBoundedFeeEstimator, compute_feerate_sat_per_1000_weight};
@@ -23,7 +23,7 @@ use crate::ln::types::ChannelId;
 use crate::ln::chan_utils;
 use crate::ln::channelmanager::{BREAKDOWN_TIMEOUT, ChannelManagerReadArgs, PaymentId};
 use crate::ln::outbound_payment::RecipientOnionFields;
-use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
 use crate::crypto::utils::sign;
 use crate::util::ser::{ReadableArgs, Writeable};
 use crate::util::test_channel_signer::TestChannelSigner;
@@ -312,6 +312,86 @@ fn archive_fully_resolved_monitors() {
 }
 
 #[test]
+fn unfunded_channel_with_reused_id_does_not_hide_balances() {
+	// Test that an inbound channel which hasn't been funded yet, and whose counterparty-chosen
+	// `temporary_channel_id` matches the `channel_id` of a closed channel, doesn't cause
+	// `ChainMonitor::get_claimable_balances` to skip the closed channel's monitor when the caller
+	// passes `list_channels()` as `ignored_channels`.
+	//
+	// The closed channel's funding transaction confirmed, so it remains tracked by ID for
+	// potential `ChannelMonitorUpdate`s and we reject an `open_channel` reusing that ID from its
+	// former counterparty. The reuse therefore has to come from a third peer, which is exactly
+	// the case the `ChainMonitor` exclusion cannot rely on the `ChannelManager` to prevent.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+	let commitment_tx = get_local_commitment_txn!(nodes[0], chan_id).remove(0);
+
+	let message = "Channel force-closed".to_owned();
+	nodes[0].node.force_close_broadcasting_latest_txn(&chan_id, &nodes[1].node.get_our_node_id(), message.clone()).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	check_closed_broadcast(&nodes[0], 1, true);
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[0], 1, reason, &[nodes[1].node.get_our_node_id()], 100_000);
+
+	mine_transaction(&nodes[0], &commitment_tx);
+	mine_transaction(&nodes[1], &commitment_tx);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[1], 1, reason, &[nodes[0].node.get_our_node_id()], 100_000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+
+	let closed_chan_balances =
+		nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances();
+	assert!(!closed_chan_balances.is_empty());
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.get_claimable_balances(&[]), closed_chan_balances);
+
+	// nodes[2] now requests a new channel, reusing the closed channel's ID as the
+	// `temporary_channel_id`, which nodes[0] accepts while it is still unfunded.
+	nodes[2].node.create_channel(nodes[0].node.get_our_node_id(), 100_000, 0, 42, Some(chan_id), None).unwrap();
+	let open_channel = get_event_msg!(nodes[2], MessageSendEvent::SendOpenChannel, nodes[0].node.get_our_node_id());
+	handle_and_accept_open_channel(&nodes[0], nodes[2].node.get_our_node_id(), &open_channel);
+	let accept_channel = get_event_msg!(nodes[0], MessageSendEvent::SendAcceptChannel, nodes[2].node.get_our_node_id());
+
+	let channels = nodes[0].node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert_eq!(channels[0].channel_id, chan_id);
+	assert!(channels[0].funding_txo.is_none());
+
+	// The unfunded channel has no `ChannelMonitor`, so ignoring it must not hide the balances of
+	// the closed channel which happens to share its ID.
+	let ignored_channels: Vec<_> = channels.iter().collect();
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.get_claimable_balances(&ignored_channels), closed_chan_balances);
+
+	// Once the new channel is funded it gets a `ChannelMonitor` of its own, under its final ID,
+	// which is ignored while the closed channel's balances remain visible.
+	nodes[2].node.handle_accept_channel(nodes[0].node.get_our_node_id(), &accept_channel);
+	let (temporary_channel_id, tx, funding_outpoint) =
+		create_funding_transaction(&nodes[2], &nodes[0].node.get_our_node_id(), 100_000, 42);
+	nodes[2].node.funding_transaction_generated(temporary_channel_id, nodes[0].node.get_our_node_id(), tx.clone()).unwrap();
+	check_added_monitors(&nodes[2], 0);
+	let funding_created = get_event_msg!(nodes[2], MessageSendEvent::SendFundingCreated, nodes[0].node.get_our_node_id());
+	nodes[0].node.handle_funding_created(nodes[2].node.get_our_node_id(), &funding_created);
+	check_added_monitors(&nodes[0], 1);
+	expect_channel_pending_event(&nodes[0], &nodes[2].node.get_our_node_id());
+	let funding_signed = get_event_msg!(nodes[0], MessageSendEvent::SendFundingSigned, nodes[2].node.get_our_node_id());
+	nodes[2].node.handle_funding_signed(nodes[0].node.get_our_node_id(), &funding_signed);
+	check_added_monitors(&nodes[2], 1);
+	expect_channel_pending_event(&nodes[2], &nodes[0].node.get_our_node_id());
+
+	let channels = nodes[0].node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert_ne!(channels[0].channel_id, chan_id);
+	assert_eq!(channels[0].funding_txo, Some(funding_outpoint));
+	let ignored_channels: Vec<_> = channels.iter().collect();
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.get_claimable_balances(&ignored_channels), closed_chan_balances);
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.list_monitors().len(), 2);
+}
+
+#[test]
 fn archive_monitor_with_pending_closure_event() {
 	// Test that we don't archive a `ChannelMonitor` which still has a closure `MonitorEvent` that
 	// the `ChannelManager` hasn't processed yet.
@@ -406,6 +486,75 @@ fn archive_monitor_with_pending_closure_event() {
 	}
 
 	// Now that the `ChannelManager` knows the channel is closed, the monitor can be archived.
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 0);
+
+	// Remove the corresponding outputs and transactions the chain source is
+	// watching. This is to make sure the `Drop` function assertions pass.
+	nodes[1].chain_source.remove_watched_txn_and_outputs(
+		OutPoint { txid: funding_tx.compute_txid(), index: 0 },
+		funding_tx.output[0].script_pubkey.clone(),
+	);
+}
+
+#[test]
+fn archive_monitor_with_in_flight_update() {
+	// Test that we don't archive a `ChannelMonitor` while a `ChannelMonitorUpdate` for it is still
+	// being persisted.
+	//
+	// A channel which never advanced its commitment state and holds no funds is archived as soon as
+	// it is closed, so the `ChannelMonitorUpdate` closing it may still be in flight when we consider
+	// archiving the monitor. The `ChannelManager` tracks the update as in-flight until it sees the
+	// `MonitorEvent::Completed` for it, which the `ChainMonitor` can only generate while it still
+	// holds the monitor, so archiving it first leaves the `ChannelManager` with an in-flight update
+	// for which no `ChannelMonitor` exists, which is not allowed on startup.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+
+	// Open a channel inbound to nodes[1] with nothing pushed to it and never confirm the funding
+	// transaction, so that nodes[1]'s monitor will be archivable as soon as the channel is closed.
+	let funding_tx = create_chan_between_nodes_with_value_init(&nodes[0], &nodes[1], 1_000_000, 0);
+	let chan_id = nodes[1].node.list_channels()[0].channel_id;
+
+	// Force-close the channel, with the persistence of the resulting `ChannelMonitorUpdate` left in
+	// progress.
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	let message = "Channel force-closed".to_owned();
+	nodes[1].node.force_close_broadcasting_latest_txn(&chan_id, &node_a_id, message.clone()).unwrap();
+	check_added_monitors(&nodes[1], 1);
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 1_000_000);
+	let (_, close_update_id) = nodes[1].chain_monitor.get_latest_mon_update_id(chan_id);
+
+	// The channel was never announced, so the only message we send is the error to our peer.
+	let close_ev = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(close_ev.len(), 1);
+	match close_ev[0] {
+		MessageSendEvent::HandleError { ref node_id, .. } => assert_eq!(*node_id, node_a_id),
+		_ => panic!("Unexpected event"),
+	}
+
+	// Applying our force-close `ChannelMonitorUpdate` caused the monitor to queue a redundant closure
+	// `MonitorEvent`, which the `ChannelManager` processes right away. The update itself, however,
+	// is still in flight, so the monitor must not be archived yet.
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[1].chain_monitor.chain_monitor.get_claimable_balances(&[]).is_empty());
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 1);
+
+	// Once the update completes and the `ChannelManager` has processed the resulting
+	// `MonitorEvent::Completed`, the monitor can be archived.
+	nodes[1].chain_monitor.chain_monitor.channel_monitor_updated(chan_id, close_update_id).unwrap();
+	// Until the `ChannelManager` has handled the resulting `MonitorEvent::Completed`, it still
+	// tracks the update as in-flight, so the monitor must not be archived yet.
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	check_added_monitors(&nodes[1], 0);
 	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
 	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 0);
 
@@ -2341,10 +2490,10 @@ fn test_revoked_counterparty_aggregated_claims() {
 #[test]
 fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	// A zero-fee commitment transaction's shared anchor output is anyone-can-spend, and a
-	// transaction spending it can pad its witness to the five elements we look for when
-	// detecting counterparty spends of revoked HTLC transactions. Ensure such an anchor spend
-	// paying an unspendable output does not cause us to claim it, as the resulting bogus claim
-	// would render the justice transactions we build for the revoked HTLCs unconfirmable.
+	// transaction spending it can pay to the revocable script we look for when detecting
+	// counterparty spends of revoked HTLC outputs. Ensure such an anchor spend does not cause us
+	// to claim its output, as the resulting worthless claim would be merged into the justice
+	// transactions we build for the revoked HTLCs.
 	let mut chanmon_cfgs = create_chanmon_cfgs(2);
 	// Required to broadcast a revoked commitment transaction.
 	chanmon_cfgs[0].keys_manager.disable_revocation_policy_check = true;
@@ -2368,11 +2517,14 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	route_payment(&nodes[0], &[&nodes[1]], 1000);
 
 	// Have the P2A anchor output of A's commitment transaction spent in the same block the
-	// commitment confirms, with a five-element witness, paying an unspendable output at the
-	// spending input's index. This used to trip the revoked HTLC detection, poisoning the
-	// justice transactions built for the revoked HTLCs in the same block.
+	// commitment confirms, with a five-element witness, paying a revocable output (with the same
+	// script as A's to_self output) at the spending input's index. This passes the revocable
+	// output check of the revoked HTLC detection, but must not trip it as the anchor output is
+	// not an HTLC we know about.
 	let anchor_index = as_revoked_txn[0].output.iter()
 		.position(|out| out.script_pubkey == chan_utils::shared_anchor_script_pubkey()).unwrap();
+	let revokeable_p2wsh = as_revoked_txn[0].output.iter()
+		.max_by_key(|out| out.value).unwrap().script_pubkey.clone();
 	let anchor_spend = Transaction {
 		version: Version::non_standard(3),
 		lock_time: LockTime::ZERO,
@@ -2385,7 +2537,7 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 		}],
 		output: vec![TxOut {
 			value: as_revoked_txn[0].output[anchor_index].value,
-			script_pubkey: ScriptBuf::new_op_return(&[]),
+			script_pubkey: revokeable_p2wsh,
 		}],
 	};
 	check_spends!(anchor_spend, as_revoked_txn[0]; allow_nonstandard: true);
@@ -2395,7 +2547,7 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	check_added_monitors(&nodes[1], 1);
 
 	// B claims the revoked to_self and HTLC outputs of A's commitment transaction, and the
-	// anchor spend must not result in a bogus claim of its unspendable output.
+	// anchor spend must not result in a claim of its output.
 	let claim_txn = nodes[1].tx_broadcaster.txn_broadcast();
 	assert_eq!(claim_txn.len(), 2);
 	for claim in claim_txn.iter() {
@@ -2424,6 +2576,140 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 			amount_satoshis: 3_000,
 		},
 	]), sorted_vec(nodes[1].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+}
+
+fn do_test_revoked_htlc_timeout_tx_preimage_witness(keyed_anchors: bool, p2a_anchor: bool) {
+	// Our signature for a counterparty's HTLC-Timeout transaction also satisfies the preimage
+	// path of the offered HTLC output it spends, which does not require a signature from the
+	// counterparty. Thus, once our counterparty has learned the preimage, they can confirm an
+	// HTLC-Timeout transaction with the three-element witness of a preimage claim. Ensure that we
+	// still claim the output of such a transaction when it spends a revoked commitment
+	// transaction.
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	// Required to broadcast a revoked commitment transaction.
+	chanmon_cfgs[1].keys_manager.disable_revocation_policy_check = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut user_config = test_default_channel_config();
+	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = keyed_anchors;
+	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = p2a_anchor;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(user_config.clone()), Some(user_config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let coinbase_tx = provide_anchor_reserves(&nodes);
+
+	let (_, _, chan_id, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+
+	// Route an HTLC from B to A, and have A claim it, providing B with the preimage and revoking
+	// B's commitment transaction containing the HTLC.
+	let payment_preimage = route_payment(&nodes[1], &[&nodes[0]], 3_000_000).0;
+	let revoked_local_txn = get_local_commitment_txn!(nodes[1], chan_id);
+	check_spends!(revoked_local_txn[0], funding_tx);
+	claim_payment(&nodes[1], &[&nodes[0]], payment_preimage);
+
+	let chan_feerate = get_feerate!(nodes[0], nodes[1], chan_id) as u64;
+	let channel_type_features = get_channel_type_features!(nodes[0], nodes[1], chan_id);
+
+	// Have B build the HTLC-Timeout transaction spending its revoked commitment transaction.
+	mine_transaction(&nodes[1], &revoked_local_txn[0]);
+	check_closed_event(&nodes[1], 1, ClosureReason::CommitmentTxConfirmed, &[nodes[0].node.get_our_node_id()], 1000000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+	connect_blocks(&nodes[1], TEST_FINAL_CLTV);
+	if keyed_anchors || p2a_anchor {
+		handle_bump_htlc_event(&nodes[1], 1);
+	}
+	let mut revoked_htlc_timeout = {
+		let mut txn = nodes[1].tx_broadcaster.unique_txn_broadcast();
+		assert_eq!(txn.len(), 1);
+		txn.pop().unwrap()
+	};
+	check_spends!(revoked_htlc_timeout, revoked_local_txn[0], coinbase_tx);
+	assert_ne!(revoked_htlc_timeout.lock_time, LockTime::ZERO);
+
+	// Swap the timeout witness (<> <A's sig> <B's sig> <> <witness script>) for a preimage one
+	// (<A's sig> <preimage> <witness script>), which leaves the transaction's txid unchanged.
+	let revoked_htlc_timeout_txid = revoked_htlc_timeout.compute_txid();
+	let timeout_witness = revoked_htlc_timeout.input[0].witness.clone();
+	assert_eq!(timeout_witness.len(), 5);
+	revoked_htlc_timeout.input[0].witness = Witness::from_slice(&[
+		timeout_witness.nth(1).unwrap(), &payment_preimage.0[..], timeout_witness.nth(4).unwrap(),
+	]);
+	check_spends!(revoked_htlc_timeout, revoked_local_txn[0], coinbase_tx);
+	assert_eq!(revoked_htlc_timeout.compute_txid(), revoked_htlc_timeout_txid);
+
+	// Once the HTLC has expired, confirm B's revoked commitment transaction, which A punishes.
+	connect_blocks(&nodes[0], revoked_htlc_timeout.lock_time.to_consensus_u32() - nodes[0].best_block_info().1);
+	mine_transaction(&nodes[0], &revoked_local_txn[0]);
+	check_closed_event(&nodes[0], 1, ClosureReason::CommitmentTxConfirmed, &[nodes[1].node.get_our_node_id()], 1000000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	let to_remote_conf_height = nodes[0].best_block_info().1 + ANTI_REORG_DELAY - 1;
+
+	let as_commitment_claim_txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(as_commitment_claim_txn.len(), 2);
+	for claim in as_commitment_claim_txn.iter() {
+		assert_eq!(claim.input.len(), 1);
+		check_spends!(claim, revoked_local_txn[0]);
+	}
+	assert_ne!(as_commitment_claim_txn[0].input[0].previous_output, as_commitment_claim_txn[1].input[0].previous_output);
+
+	let commitment_tx_fee = chan_feerate *
+		(chan_utils::commitment_tx_base_weight(&channel_type_features) + chan_utils::COMMITMENT_TX_WEIGHT_PER_HTLC) / 1000;
+	let anchor_outputs_value = if keyed_anchors { channel::ANCHOR_OUTPUT_VALUE_SATOSHI * 2 } else { 0 };
+	let to_remote_balance = Balance::ClaimableAwaitingConfirmations {
+		// to_remote output in B's revoked commitment
+		amount_satoshis: 1_000_000 - 500_000 - commitment_tx_fee - anchor_outputs_value,
+		confirmation_height: to_remote_conf_height,
+		source: BalanceSource::CounterpartyForceClosed,
+	};
+	let to_self_balance = Balance::CounterpartyRevokedOutputClaimable {
+		// to_self output in B's revoked commitment
+		amount_satoshis: 500_000 - 3_000,
+	};
+	let htlc_balance = Balance::CounterpartyRevokedOutputClaimable {
+		amount_satoshis: 3_000,
+	};
+	assert_eq!(sorted_vec(vec![to_remote_balance.clone(), to_self_balance.clone(), htlc_balance.clone()]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	// B then confirms its HTLC-Timeout transaction with the preimage witness. A must claim its
+	// output through the revocation path, just as it would have with the timeout witness.
+	mine_transaction(&nodes[0], &revoked_htlc_timeout);
+	let as_htlc_claim_tx = {
+		let mut txn = nodes[0].tx_broadcaster.txn_broadcast();
+		assert_eq!(txn.len(), 1);
+		txn.pop().unwrap()
+	};
+	assert_eq!(as_htlc_claim_tx.input.len(), 1);
+	assert_eq!(as_htlc_claim_tx.input[0].previous_output,
+		bitcoin::OutPoint { txid: revoked_htlc_timeout_txid, vout: 0 });
+	check_spends!(as_htlc_claim_tx, revoked_htlc_timeout);
+	assert_eq!(sorted_vec(vec![to_remote_balance.clone(), to_self_balance.clone(), htlc_balance]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	mine_transaction(&nodes[0], &as_htlc_claim_tx);
+	let htlc_claim_balance = Balance::ClaimableAwaitingConfirmations {
+		amount_satoshis: as_htlc_claim_tx.output[0].value.to_sat(),
+		confirmation_height: nodes[0].best_block_info().1 + ANTI_REORG_DELAY - 1,
+		source: BalanceSource::CounterpartyForceClosed,
+	};
+	assert_eq!(sorted_vec(vec![to_remote_balance, to_self_balance.clone(), htlc_claim_balance]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 3);
+	test_spendable_output(&nodes[0], &revoked_local_txn[0], false);
+	connect_blocks(&nodes[0], 2);
+	test_spendable_output(&nodes[0], &as_htlc_claim_tx, false);
+	assert_eq!(vec![to_self_balance],
+		nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances());
+}
+
+#[test]
+fn test_revoked_htlc_timeout_tx_preimage_witness() {
+	do_test_revoked_htlc_timeout_tx_preimage_witness(false, false);
+	do_test_revoked_htlc_timeout_tx_preimage_witness(true, false);
+	do_test_revoked_htlc_timeout_tx_preimage_witness(false, true);
 }
 
 fn do_test_claimable_balance_correct_while_payment_pending(outbound_payment: bool, keyed_anchors: bool, p2a_anchor: bool) {
@@ -4265,4 +4551,101 @@ fn do_test_claim_split_from_resolved_holder_htlc_output(p2a_anchor: bool) {
 fn test_claim_split_from_resolved_holder_htlc_output() {
 	do_test_claim_split_from_resolved_holder_htlc_output(false);
 	do_test_claim_split_from_resolved_holder_htlc_output(true);
+}
+
+#[test]
+fn test_revoked_commitment_claim_urgent_conf_target() {
+	// Tests that a revoked counterparty commitment transaction's outputs are claimed at
+	// `ConfirmationTarget::UrgentOnChainSweep` even when no HTLCs are pending on the latest
+	// commitment transactions. Previously the justice transaction fell back to
+	// `ConfirmationTarget::OutputSpendingFee`, which integrators are expected to set near the
+	// mempool minimum, letting a cheating counterparty outlast the justice transaction's feerate
+	// bumps with a spend of its revoked to_self output once the CSV delay expires.
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	// We broadcast a second-to-latest commitment transaction, without providing the revocation
+	// secret to the counterparty. However, because we always immediately take the revocation
+	// secret from the keys_manager, we would panic at broadcast as we're trying to sign a
+	// transaction which, from the point of view of our keys_manager, is revoked.
+	chanmon_cfgs[0].keys_manager.disable_revocation_policy_check = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut user_config = test_default_channel_config();
+	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = false;
+	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = false;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(user_config.clone()), Some(user_config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	// Make the two conf targets easily distinguishable in the justice transaction's feerate.
+	nodes[1].fee_estimator.target_override.lock().unwrap().insert(ConfirmationTarget::OutputSpendingFee, 253);
+	nodes[1].fee_estimator.target_override.lock().unwrap().insert(ConfirmationTarget::UrgentOnChainSweep, 12_500);
+
+	let (_, _, chan_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 100_000_000);
+
+	// The channel never carries HTLCs, so nothing but a revoked commitment transaction on chain
+	// could make B's claims urgent.
+	let as_revoked_txn = get_local_commitment_txn!(nodes[0], chan_id);
+	assert_eq!(as_revoked_txn.len(), 1);
+
+	// Have A push an update_fee through the channel. B signs A's new commitment and revokes the
+	// one above, leaving B's latest holder and counterparty commitment transactions without any
+	// HTLCs.
+	{
+		let mut feerate_lock = chanmon_cfgs[0].fee_estimator.sat_per_kw.lock().unwrap();
+		*feerate_lock += 20;
+	}
+	nodes[0].node.timer_tick_occurred();
+	check_added_monitors(&nodes[0], 1);
+
+	let events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(events.len(), 1);
+	let (update_msg, commitment_signed) = match events[0] {
+		MessageSendEvent::UpdateHTLCs {
+			updates: msgs::CommitmentUpdate { ref update_fee, ref commitment_signed, .. },
+			..
+		} => (update_fee.as_ref(), commitment_signed),
+		_ => panic!("Unexpected event"),
+	};
+	nodes[1].node.handle_update_fee(node_a_id, update_msg.unwrap());
+	nodes[1].node.handle_commitment_signed_batch_test(node_a_id, commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+
+	let (raa, cs) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &raa);
+	nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &cs);
+	check_added_monitors(&nodes[0], 2);
+
+	let events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(events.len(), 1);
+	let raa = match events[0] {
+		MessageSendEvent::SendRevokeAndACK { ref node_id, ref msg } => {
+			assert_eq!(node_id, &node_b_id);
+			(*msg).clone()
+		},
+		_ => panic!("Unexpected event"),
+	};
+	nodes[1].node.handle_revoke_and_ack(node_a_id, &raa);
+	check_added_monitors(&nodes[1], 1);
+
+	// Confirm A's now-revoked commitment transaction. B claims its revoked to_self output with a
+	// justice transaction fee-rated at the `UrgentOnChainSweep` estimate.
+	mine_transaction(&nodes[1], &as_revoked_txn[0]);
+	check_closed_event(&nodes[1], 1, ClosureReason::CommitmentTxConfirmed, &[node_a_id], 1_000_000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+
+	let claim_txn: Vec<_> = nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().drain(..)
+		.filter(|tx| tx.input.iter().any(|inp| inp.previous_output.txid == as_revoked_txn[0].compute_txid()))
+		.collect();
+	assert_eq!(claim_txn.len(), 1);
+	let claim_fee = claim_txn[0].input.iter().map(|txin| {
+		assert_eq!(txin.previous_output.txid, as_revoked_txn[0].compute_txid());
+		as_revoked_txn[0].output[txin.previous_output.vout as usize].value.to_sat()
+	}).sum::<u64>() - claim_txn[0].output.iter().map(|txout| txout.value.to_sat()).sum::<u64>();
+	let claim_feerate = claim_fee * 1000 / claim_txn[0].weight().to_wu();
+	// Prior to the fix the justice transaction was fee-rated at the 253 sat/kW
+	// `OutputSpendingFee` estimate instead of the 12,500 sat/kW `UrgentOnChainSweep` one.
+	assert!(claim_feerate > 10_000, "justice tx feerate was {} sat/kW", claim_feerate);
 }

@@ -13,6 +13,7 @@ use crate::chain::chaininterface::{FundingPurpose, TransactionType, FEERATE_FLOO
 use crate::chain::channelmonitor::{ANTI_REORG_DELAY, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::chain::transaction::OutPoint;
 use crate::chain::{ChannelMonitorUpdateStatus, Confirm};
+use crate::events::bump_transaction::BumpTransactionEvent;
 use crate::events::{
 	ClosureReason, Event, FundingInfo, HTLCHandlingFailureType, NegotiationFailureReason,
 };
@@ -20,7 +21,7 @@ use crate::ln::chan_utils;
 use crate::ln::channel::{
 	ANCHOR_OUTPUT_VALUE_SATOSHI, CHANNEL_ANNOUNCEMENT_PROPAGATION_DELAY,
 	DISCONNECT_PEER_AWAITING_RESPONSE_TICKS, FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE,
-	MIN_CHANNEL_VALUE_SATOSHIS,
+	MAX_UNMONITORED_SIGNED_SPLICE_TXIDS, MIN_CHANNEL_VALUE_SATOSHIS,
 };
 use crate::ln::channel_state::{SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails};
 use crate::ln::channelmanager::{
@@ -35,6 +36,7 @@ use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler, MessageSe
 use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::ln::types::ChannelId;
 use crate::routing::router::{PaymentParameters, RouteParameters};
+use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::string::UntrustedString;
 use crate::util::config::UserConfig;
@@ -7224,6 +7226,190 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 	if !complete_update_while_disconnected {
 		assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 	}
+}
+
+#[test]
+fn test_splice_early_peer_tx_signatures_during_pending_monitor_update() {
+	// Test that a peer sending its `tx_signatures` before receiving ours does not trip a debug
+	// assertion while the monitor update for our initial post-splice commitment is still in
+	// flight. Because we send our `tx_signatures` first, we don't have them available when the
+	// peer's `tx_signatures` is received, and once the monitor update completes we release our
+	// `tx_signatures` and broadcast the splice transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let initiator_contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+
+	let splice_txid = if let Event::FundingTransactionReadyForSigning {
+		channel_id: event_channel_id,
+		counterparty_node_id,
+		unsigned_transaction,
+		..
+	} = get_event!(nodes[0], Event::FundingTransactionReadyForSigning)
+	{
+		assert_eq!(event_channel_id, channel_id);
+		assert_eq!(counterparty_node_id, node_id_1);
+		let splice_txid = unsigned_transaction.compute_txid();
+		let partially_signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+		nodes[0]
+			.node
+			.funding_transaction_signed(&channel_id, &node_id_1, partially_signed_tx)
+			.unwrap();
+		splice_txid
+	} else {
+		panic!("Expected FundingTransactionReadyForSigning event");
+	};
+
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+
+	// Leave the monitor update for node 1's processing of the initiator's initial
+	// `commitment_signed` pending, withholding its `tx_signatures`.
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+	// The acceptor's own initial `commitment_signed` is still sent, but its `tx_signatures` are
+	// withheld until the monitor update completes.
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::UpdateHTLCs { .. }));
+
+	// A misbehaving peer may send its `tx_signatures` before receiving ours. It contributed no
+	// inputs to the splice, so its `tx_signatures` carries no witnesses, only a shared input
+	// signature, which is not verified until the exchange completes.
+	let peer_tx_signatures = msgs::TxSignatures {
+		channel_id,
+		tx_hash: splice_txid,
+		witnesses: vec![],
+		shared_input_signature: Some(Signature::from_compact(&[1u8; 64]).unwrap()),
+	};
+	nodes[1].node.handle_tx_signatures(node_id_0, &peer_tx_signatures);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Once the monitor update completes, we release our `tx_signatures` and broadcast the splice
+	// transaction.
+	nodes[1].chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+
+	let acceptor_tx_signatures =
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	assert_eq!(acceptor_tx_signatures.tx_hash, splice_txid);
+
+	let txn = nodes[1].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1, "{txn:?}");
+	assert_eq!(txn[0].compute_txid(), splice_txid);
+}
+
+#[test]
+fn test_splice_async_signer_tx_signatures_during_pending_monitor_update() {
+	// Test that receiving the counterparty's `tx_signatures` while the monitor update for our
+	// initial post-splice commitment is still in flight does not trip a debug assertion when our
+	// own `tx_signatures` are not yet available because an async signer has not returned the
+	// shared input signature. Once the monitor update completes and the signer is unblocked, we
+	// release our `tx_signatures` and broadcast the splice transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let initiator_contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+
+	// Make the shared input signature unavailable, as with an async signer.
+	nodes[0].disable_channel_signer_op(&node_id_1, &channel_id, SignerOp::SignSpliceSharedInput);
+
+	let splice_txid = if let Event::FundingTransactionReadyForSigning {
+		channel_id: event_channel_id,
+		counterparty_node_id,
+		unsigned_transaction,
+		..
+	} = get_event!(nodes[0], Event::FundingTransactionReadyForSigning)
+	{
+		assert_eq!(event_channel_id, channel_id);
+		assert_eq!(counterparty_node_id, node_id_1);
+		let splice_txid = unsigned_transaction.compute_txid();
+		let partially_signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+		nodes[0]
+			.node
+			.funding_transaction_signed(&channel_id, &node_id_1, partially_signed_tx)
+			.unwrap();
+		splice_txid
+	} else {
+		panic!("Expected FundingTransactionReadyForSigning event");
+	};
+
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	let counterparty_commit_sig =
+		if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
+			updates.commitment_signed[0].clone()
+		} else {
+			panic!("Expected UpdateHTLCs message");
+		};
+	let counterparty_tx_signatures =
+		if let MessageSendEvent::SendTxSignatures { ref msg, .. } = &msg_events[1] {
+			msg.clone()
+		} else {
+			panic!("Expected SendTxSignatures message");
+		};
+
+	// Leave the monitor update for node 0's processing of the acceptor's initial
+	// `commitment_signed` pending, and deliver the acceptor's `tx_signatures` while both the
+	// monitor update and the shared input signature are still pending.
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[0].node.handle_commitment_signed(node_id_1, &counterparty_commit_sig);
+	check_added_monitors(&nodes[0], 1);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	nodes[0].node.handle_tx_signatures(node_id_1, &counterparty_tx_signatures);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Complete the monitor update, then unblock the signer. The initiator releases its
+	// `tx_signatures` and broadcasts the splice transaction.
+	nodes[0].chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	nodes[0].enable_channel_signer_op(&node_id_1, &channel_id, SignerOp::SignSpliceSharedInput);
+	nodes[0].node.signer_unblocked(None);
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+
+	let initiator_tx_signatures =
+		get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
+	assert_eq!(initiator_tx_signatures.tx_hash, splice_txid);
+
+	let txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1, "{txn:?}");
+	assert_eq!(txn[0].compute_txid(), splice_txid);
 }
 
 #[test]
@@ -18177,6 +18363,227 @@ fn test_splice_rbf_duplicate_txid_rejected() {
 	assert_eq!(candidate_txid(&candidates[0]), splice_txid);
 }
 
+/// Has `initiator` negotiate a splice-in with `acceptor`, which signs for it, and then abandon it.
+/// Returns the initiator's `splice_init` and construction messages such that the negotiation can be
+/// repeated with `acceptor`, along with the `tx_abort` sent by the initiator.
+#[cfg(test)]
+fn negotiate_and_abandon_recorded_splice_in<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+) -> (msgs::SpliceInit, Vec<MessageSendEvent>, msgs::TxAbort) {
+	let node_id_acceptor = acceptor.node.get_our_node_id();
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let added_value = Amount::from_sat(100_000);
+	let funding_feerate = FeeRate::from_sat_per_kwu(1000);
+	let (contribution, splice_init, construction_msgs) =
+		negotiate_recorded_splice_in(initiator, acceptor, channel_id, added_value, funding_feerate);
+	let _ = get_event!(initiator, Event::FundingTransactionReadyForSigning);
+	let commitment_signed = get_htlc_update_msgs(acceptor, &node_id_initiator).commitment_signed;
+	assert_eq!(commitment_signed.len(), 1);
+	check_added_monitors(acceptor, 0);
+
+	initiator.node.cancel_funding_contributed(&channel_id, &node_id_acceptor).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	expect_splice_failed_events(initiator, &channel_id, contribution, reason);
+	let tx_abort = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, node_id_acceptor);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	let tx_abort_ack = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	initiator.node.handle_tx_abort(node_id_acceptor, &tx_abort_ack);
+
+	(splice_init, construction_msgs, tx_abort)
+}
+
+
+/// Delivers one of the initiator's interactive transaction construction messages to `acceptor`,
+/// returning whether it was the initiator's final `tx_complete`.
+#[cfg(test)]
+fn deliver_construction_msg<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey, event: &MessageSendEvent,
+) -> bool {
+	match event {
+		MessageSendEvent::SendTxAddInput { msg, .. } => {
+			acceptor.node.handle_tx_add_input(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxAddOutput { msg, .. } => {
+			acceptor.node.handle_tx_add_output(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxComplete { msg, .. } => {
+			acceptor.node.handle_tx_complete(node_id_initiator, msg);
+			true
+		},
+		_ => panic!("Unexpected construction message {event:?}"),
+	}
+}
+
+/// Negotiates a splice-in from `initiator` until the interactive transaction is constructed,
+/// returning the initiator's contribution along with its `splice_init` and construction messages
+/// such that the same transaction can be negotiated with `acceptor` again.
+#[cfg(test)]
+fn negotiate_recorded_splice_in<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	value_added: Amount, feerate: FeeRate,
+) -> (FundingContribution, msgs::SpliceInit, Vec<MessageSendEvent>) {
+	let node_id_acceptor = acceptor.node.get_our_node_id();
+	let node_id_initiator = initiator.node.get_our_node_id();
+	let contribution =
+		do_initiate_splice_in_at_feerate(initiator, acceptor, channel_id, value_added, feerate);
+
+	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, node_id_acceptor);
+	acceptor.node.handle_stfu(node_id_initiator, &stfu);
+	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
+	initiator.node.handle_stfu(node_id_acceptor, &stfu);
+	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
+	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
+	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
+
+	let mut construction_msgs = Vec::new();
+	loop {
+		let mut events = initiator.node.get_and_clear_pending_msg_events();
+		assert_eq!(events.len(), 1, "{events:?}");
+		let event = events.remove(0);
+		let done = deliver_construction_msg(acceptor, node_id_initiator, &event);
+		construction_msgs.push(event);
+		if done {
+			break;
+		}
+		let tx_complete =
+			get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		initiator.node.handle_tx_complete(node_id_acceptor, &tx_complete);
+	}
+	(contribution, splice_init, construction_msgs)
+}
+
+/// Delivers the initiator's recorded construction messages to `acceptor`, which has already
+/// agreed to negotiate a funding transaction.
+#[cfg(test)]
+fn replay_construction_msgs<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey,
+	construction_msgs: &[MessageSendEvent],
+) {
+	for event in construction_msgs {
+		if !deliver_construction_msg(acceptor, node_id_initiator, event) {
+			let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		}
+	}
+}
+
+/// Negotiates a new splice with `acceptor` from the initiator's recorded messages.
+#[cfg(test)]
+fn replay_recorded_splice<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey, splice_init: &msgs::SpliceInit,
+	construction_msgs: &[MessageSendEvent],
+) {
+	let stfu = msgs::Stfu { channel_id: splice_init.channel_id, initiator: true };
+	acceptor.node.handle_stfu(node_id_initiator, &stfu);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
+	acceptor.node.handle_splice_init(node_id_initiator, splice_init);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	replay_construction_msgs(acceptor, node_id_initiator, construction_msgs);
+}
+
+#[test]
+fn test_abandoned_splice_txid_rejected() {
+	// A counterparty may abort a splice negotiation after receiving our initial
+	// `commitment_signed`, which no `ChannelMonitorUpdate` tracks. We must refuse to negotiate the
+	// same transaction again, as the counterparty could otherwise confirm it while holding a
+	// signed commitment transaction our `ChannelMonitor` knows nothing about.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (acceptor, initiator) = (&nodes[0], &nodes[1]);
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(200_000));
+	let (splice_init, construction_msgs, tx_abort) =
+		negotiate_and_abandon_recorded_splice_in(initiator, acceptor, channel_id);
+
+	// Have the commitment transactions change such that the one the acceptor signed is revoked.
+	send_payment(acceptor, &[initiator], 1_000_000);
+
+	replay_recorded_splice(acceptor, node_id_initiator, &splice_init, &construction_msgs);
+	let tx_abort_reject =
+		get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	assert_eq!(
+		tx_abort_data(&tx_abort_reject),
+		"Negotiated transaction was already signed for in an abandoned negotiation",
+	);
+	check_added_monitors(acceptor, 0);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// Any other transaction can still be negotiated.
+	let mut other_splice_init = splice_init.clone();
+	other_splice_init.locktime += 1;
+	replay_recorded_splice(acceptor, node_id_initiator, &other_splice_init, &construction_msgs);
+	let commitment_signed = get_htlc_update_msgs(acceptor, &node_id_initiator).commitment_signed;
+	assert_eq!(commitment_signed.len(), 1);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+}
+
+#[test]
+fn test_abandoned_splice_negotiations_limit() {
+	// Each splice negotiation the counterparty aborts after receiving our initial
+	// `commitment_signed` leaves us tracking its funding transaction. Once we track
+	// `MAX_UNMONITORED_SIGNED_SPLICE_TXIDS` of them, we refuse any further negotiations initiated by
+	// the counterparty.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (acceptor, initiator) = (&nodes[0], &nodes[1]);
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(200_000));
+	let (splice_init, construction_msgs, tx_abort) =
+		negotiate_and_abandon_recorded_splice_in(initiator, acceptor, channel_id);
+
+	// Negotiate a different transaction each time by varying its locktime.
+	let replay_with_locktime_offset = |offset: usize| {
+		let mut splice_init = splice_init.clone();
+		splice_init.locktime += offset as u32;
+		replay_recorded_splice(acceptor, node_id_initiator, &splice_init, &construction_msgs);
+	};
+	for offset in 1..MAX_UNMONITORED_SIGNED_SPLICE_TXIDS {
+		replay_with_locktime_offset(offset);
+		let _ = get_htlc_update_msgs(acceptor, &node_id_initiator);
+		acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+		let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	}
+
+	replay_with_locktime_offset(MAX_UNMONITORED_SIGNED_SPLICE_TXIDS);
+	let tx_abort_reject =
+		get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	assert_eq!(
+		tx_abort_data(&tx_abort_reject),
+		"Too many negotiations were abandoned after we signed for them",
+	);
+	check_added_monitors(acceptor, 0);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// The channel remains usable otherwise, including for splices we initiate ourselves.
+	send_payment(acceptor, &[initiator], 1_000_000);
+	let added_value = Amount::from_sat(100_000);
+	let funding_feerate = FeeRate::from_sat_per_kwu(1000);
+	let contribution = do_initiate_splice_in_at_feerate(
+		acceptor,
+		initiator,
+		channel_id,
+		added_value,
+		funding_feerate,
+	);
+	let _ = splice_channel(acceptor, initiator, channel_id, contribution);
+}
+
 #[test]
 fn test_configured_inbound_splice_min_depth() {
 	// With `inbound_splice_min_depth` and `outbound_splice_min_depth` set, a splice funded without
@@ -18962,4 +19369,325 @@ fn test_malformed_tx_ack_rbf_resets_pending_splice_and_emits_failed() {
 	));
 	let details = nodes[0].node.list_channels()[0].splice_details.clone().unwrap();
 	assert_eq!(details.candidates.len(), 1);
+}
+
+#[test]
+fn test_coop_close_while_splice_pending() {
+	do_test_coop_close_with_pending_splice(false, false, false);
+}
+
+#[test]
+fn test_coop_close_while_splice_pending_peer_initiated_shutdown() {
+	do_test_coop_close_with_pending_splice(true, false, false);
+}
+
+#[test]
+fn test_coop_close_while_splice_pending_htlc_in_flight() {
+	do_test_coop_close_with_pending_splice(false, true, false);
+}
+
+#[test]
+fn test_coop_close_while_splice_pending_reload() {
+	do_test_coop_close_with_pending_splice(false, false, true);
+}
+
+#[cfg(test)]
+fn do_test_coop_close_with_pending_splice(
+	peer_initiates_shutdown: bool, htlc_in_flight: bool, reload_after_shutdown: bool,
+) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_0, persister_1);
+	let (chain_monitor_0, chain_monitor_1);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_0, node_1);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	// Advance the commitments so the channel can be spliced.
+	let _ = send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	let added_value = Amount::from_sat(initial_channel_value_sat * 2);
+	let utxo_value = added_value * 3 / 4;
+	provide_utxo_reserves(&nodes, 2, utxo_value);
+
+	let prev_funding_txid = get_monitor!(nodes[0], channel_id).get_funding_txo().txid;
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (splice_tx, new_funding_script) =
+		splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	let splice_txid = splice_tx.compute_txid();
+	let spliced_value_sat = splice_tx
+		.output
+		.iter()
+		.find(|o| o.script_pubkey == new_funding_script)
+		.unwrap()
+		.value
+		.to_sat();
+
+	let payment_preimage = if htlc_in_flight {
+		// Leave an HTLC pending on the channel while the `shutdown`s are exchanged.
+		let (payment_preimage, ..) = route_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+		Some(payment_preimage)
+	} else {
+		None
+	};
+
+	// Exchange `shutdown` while the splice is still below the depth needed for `splice_locked`.
+	if peer_initiates_shutdown {
+		nodes[1].node.close_channel(&channel_id, &node_id_0).unwrap();
+		let shutdown_1 = get_event_msg!(nodes[1], MessageSendEvent::SendShutdown, node_id_0);
+		nodes[0].node.handle_shutdown(node_id_1, &shutdown_1);
+		let shutdown_0 = get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_id_1);
+		nodes[1].node.handle_shutdown(node_id_0, &shutdown_0);
+	} else {
+		nodes[0].node.close_channel(&channel_id, &node_id_1).unwrap();
+		let shutdown_0 = get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_id_1);
+		nodes[1].node.handle_shutdown(node_id_0, &shutdown_0);
+		let shutdown_1 = get_event_msg!(nodes[1], MessageSendEvent::SendShutdown, node_id_0);
+		nodes[0].node.handle_shutdown(node_id_1, &shutdown_1);
+	}
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	if reload_after_shutdown {
+		let encoded_monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+		reload_node!(
+			nodes[0],
+			nodes[0].node.encode(),
+			&[&encoded_monitor_0],
+			persister_0,
+			chain_monitor_0,
+			node_0
+		);
+		let encoded_monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+		reload_node!(
+			nodes[1],
+			nodes[1].node.encode(),
+			&[&encoded_monitor_1],
+			persister_1,
+			chain_monitor_1,
+			node_1
+		);
+
+		// The reloaded managers have no live peer connection to tear down.
+		connect_nodes(&nodes[0], &nodes[1]);
+		let reestablish_0 = get_chan_reestablish_msgs!(nodes[0], nodes[1]);
+		let reestablish_1 = get_chan_reestablish_msgs!(nodes[1], nodes[0]);
+		nodes[0].node.handle_channel_reestablish(node_id_1, &reestablish_1[0]);
+		nodes[1].node.handle_channel_reestablish(node_id_0, &reestablish_0[0]);
+		for (sender, recipient, recipient_id) in
+			[(&nodes[0], &nodes[1], node_id_1), (&nodes[1], &nodes[0], node_id_0)]
+		{
+			let sender_id = sender.node.get_our_node_id();
+			for msg_event in sender.node.get_and_clear_pending_msg_events() {
+				match msg_event {
+					MessageSendEvent::SendShutdown { node_id, msg } => {
+						assert_eq!(node_id, recipient_id);
+						recipient.node.handle_shutdown(sender_id, &msg);
+					},
+					MessageSendEvent::SendChannelUpdate { .. } => {},
+					other => panic!("Unexpected event {:?}", other),
+				}
+			}
+		}
+		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+		// Events for payments which completed before the reload are replayed by the reloaded
+		// manager.
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		let _ = nodes[1].node.get_and_clear_pending_events();
+	}
+
+	if let Some(payment_preimage) = payment_preimage {
+		claim_payment(&nodes[0], &[&nodes[1]], payment_preimage);
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		let _ = nodes[1].node.get_and_clear_pending_events();
+	}
+
+	// The closing_signed negotiation must not start until the pending splice has locked.
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Confirm the splice to its required depth and exchange `splice_locked`, then the cooperative
+	// close completes on the promoted splice funding.
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
+	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
+	let splice_locked_for_node_1 =
+		get_event_msg!(nodes[0], MessageSendEvent::SendSpliceLocked, node_id_1);
+	nodes[1].node.handle_splice_locked(node_id_0, &splice_locked_for_node_1);
+	let mut msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	if let MessageSendEvent::SendSpliceLocked { msg, .. } = msg_events.remove(0) {
+		nodes[0].node.handle_splice_locked(node_id_1, &msg);
+	} else {
+		panic!("Unexpected messages: {msg_events:?}");
+	}
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(events[0], Event::ChannelReady { .. }), "{events:?}");
+	assert!(events.len() == 1, "{events:?}");
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert!(matches!(events[0], Event::ChannelReady { .. }), "{events:?}");
+	assert!(events.len() == 1, "{events:?}");
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
+	for node in [&nodes[0], &nodes[1]] {
+		node.chain_source.remove_watched_by_txid(prev_funding_txid);
+	}
+
+	// Now the closing_signed negotiation runs on the promoted splice funding.
+	nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	let closing_signed_0 = get_event_msg!(nodes[0], MessageSendEvent::SendClosingSigned, node_id_1);
+	nodes[1].node.handle_closing_signed(node_id_0, &closing_signed_0);
+	let closing_signed_1 = get_event_msg!(nodes[1], MessageSendEvent::SendClosingSigned, node_id_0);
+	nodes[0].node.handle_closing_signed(node_id_1, &closing_signed_1);
+	let (_, closing_signed_0) = get_closing_signed_broadcast(&nodes[0], node_id_1);
+	nodes[1].node.handle_closing_signed(node_id_0, &closing_signed_0.unwrap());
+	let (_, none_1) = get_closing_signed_broadcast(&nodes[1], node_id_0);
+	assert!(none_1.is_none());
+
+	for node in [&nodes[0], &nodes[1]] {
+		let broadcaster = node.tx_broadcaster.txn_broadcasted.lock().unwrap();
+		assert_eq!(broadcaster.len(), 1);
+		let closing_tx = &broadcaster[0];
+		// The closing transaction spends the splice funding output, not the superseded
+		// pre-splice one.
+		assert_eq!(closing_tx.input[0].previous_output.txid, splice_txid);
+		let total_out_value_sat = closing_tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+		assert!(total_out_value_sat < spliced_value_sat);
+		assert!(total_out_value_sat > spliced_value_sat - 2_000);
+	}
+	assert!(nodes[0].node.list_channels().is_empty());
+	assert!(nodes[1].node.list_channels().is_empty());
+	let (node_0_reason, node_1_reason) = if peer_initiates_shutdown {
+		(
+			ClosureReason::CounterpartyInitiatedCooperativeClosure,
+			ClosureReason::LocallyInitiatedCooperativeClosure,
+		)
+	} else {
+		(
+			ClosureReason::LocallyInitiatedCooperativeClosure,
+			ClosureReason::CounterpartyInitiatedCooperativeClosure,
+		)
+	};
+	check_closed_event(&nodes[0], 1, node_0_reason, &[node_id_1], spliced_value_sat);
+	check_closed_event(&nodes[1], 1, node_1_reason, &[node_id_0], spliced_value_sat);
+}
+
+#[test]
+fn test_peer_closing_signed_while_splice_pending_force_closes() {
+	// A peer-sent `closing_signed` must not complete a cooperative close while a negotiated
+	// splice is still pending: the closing transaction would spend the superseded pre-splice
+	// funding. The channel force-closes on the post-splice commitment instead, even when the
+	// peer's `closing_signed` is otherwise valid.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+	// Advance the commitments so the channel can be spliced.
+	let _ = send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	let added_value = Amount::from_sat(initial_channel_value_sat * 2);
+	let utxo_value = added_value * 3 / 4;
+	provide_utxo_reserves(&nodes, 2, utxo_value);
+
+	let prev_funding_txid = get_monitor!(nodes[0], channel_id).get_funding_txo().txid;
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+
+	// Exchange `shutdown` while the splice is still below the depth needed for `splice_locked`.
+	nodes[0].node.close_channel(&channel_id, &node_id_1).unwrap();
+	let shutdown_0 = get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_id_1);
+	nodes[1].node.handle_shutdown(node_id_0, &shutdown_0);
+	let shutdown_1 = get_event_msg!(nodes[1], MessageSendEvent::SendShutdown, node_id_0);
+	nodes[0].node.handle_shutdown(node_id_1, &shutdown_1);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Hand-craft a `closing_signed` from node 0 carrying a valid signature over the closing
+	// transaction node 1 would build on the superseded pre-splice funding.
+	let proposed_fee_sat = 1_000;
+	let (closing_tx, fee_satoshis) = {
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(nodes[1], nodes[0], per_peer_lock, peer_state_lock, channel_id)
+			.as_funded()
+			.unwrap();
+		let (closing_tx, used_fee_sat) =
+			chan.build_closing_transaction(proposed_fee_sat, false).unwrap();
+		assert_eq!(used_fee_sat, proposed_fee_sat);
+		(closing_tx, used_fee_sat)
+	};
+	let signature = {
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, channel_id)
+			.as_funded()
+			.unwrap();
+		EcdsaChannelSigner::sign_closing_transaction(
+			&nodes[0].keys_manager.derive_channel_keys(&chan.context.channel_keys_id),
+			&chan.funding.channel_transaction_parameters,
+			&closing_tx,
+			&Secp256k1::new(),
+		)
+		.unwrap()
+	};
+	let peer_closing_signed =
+		msgs::ClosingSigned { channel_id, fee_satoshis, signature, fee_range: None };
+
+	nodes[1].node.handle_closing_signed(node_id_0, &peer_closing_signed);
+
+	// Node 1 force-closes rather than completing the close on the superseded pre-splice funding.
+	let err = "Remote end sent us a closing_signed while a splice was still pending".to_owned();
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert!(msg_events.iter().any(|event| matches!(
+		event,
+		MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::SendErrorMessage { msg, .. },
+			..
+		} if msg.data == err
+	)));
+	check_closed_events(
+		&nodes[1],
+		&[ExpectedCloseEvent {
+			channel_id: Some(channel_id),
+			reason: Some(ClosureReason::ProcessingError { err }),
+			..Default::default()
+		}],
+	);
+	check_added_monitors(&nodes[1], 1);
+
+	// The force-close recovers on the post-splice commitment, spending the splice funding output,
+	// not on the superseded pre-splice funding outpoint.
+	let events = nodes[1].chain_monitor.chain_monitor.get_and_clear_pending_events();
+	let commitment_txs = events
+		.iter()
+		.filter_map(|event| match event {
+			Event::BumpTransaction(BumpTransactionEvent::ChannelClose {
+				commitment_tx, ..
+			}) => Some(commitment_tx),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	assert!(!commitment_txs.is_empty(), "{events:?}");
+	for tx in &commitment_txs {
+		check_spends!(tx, splice_tx);
+		assert_ne!(tx.input[0].previous_output.txid, prev_funding_txid);
+	}
+	assert!(nodes[1].node.list_channels().is_empty());
 }

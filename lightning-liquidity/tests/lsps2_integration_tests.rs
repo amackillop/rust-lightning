@@ -41,6 +41,7 @@ use lightning::log_error;
 use lightning::routing::router::{PaymentParameters, RouteHint, RouteHintHop, RouteParameters};
 use lightning::sign::NodeSigner;
 use lightning::util::config::{HTLCInterceptionFlags, UserConfig};
+use lightning::util::errors::APIError;
 use lightning::util::logger::Logger;
 use lightning::util::test_utils::{TestBroadcaster, TestStore};
 
@@ -150,7 +151,7 @@ fn create_jit_invoice(
 		htlc_maximum_msat: None,
 	}]);
 
-	let currency = Network::Bitcoin.into();
+	let currency = Network::Testnet.into();
 	let mut invoice_builder = InvoiceBuilder::new(currency)
 		.description(description.to_string())
 		.payment_hash(payment_hash)
@@ -2426,6 +2427,72 @@ fn max_total_requests_buy_rejected() {
 }
 
 #[test]
+fn pending_requests_pruned_on_disconnect_release_total_limit() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, _) = setup_test_lsps2_nodes(nodes);
+	let LSPSNodes { service_node, client_node } = lsps_nodes;
+
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+
+	let client_handler = client_node.liquidity_manager.lsps2_client_handler().unwrap();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	// Repeatedly send a `get_info` request and disconnect before it is answered, so that the
+	// pending request is pruned from the peer state.
+	let mut last_request_id = None;
+	for _ in 0..MAX_TOTAL_PENDING_REQUESTS {
+		let _ = client_handler.request_opening_params(service_node_id, None);
+		let req_msg = get_lsps_message!(client_node, service_node_id);
+		service_node.liquidity_manager.handle_custom_message(req_msg, client_node_id).unwrap();
+
+		match service_node.liquidity_manager.next_event().unwrap() {
+			LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::GetInfo { request_id, .. }) => {
+				last_request_id = Some(request_id);
+			},
+			_ => panic!("Unexpected event"),
+		}
+
+		service_node.liquidity_manager.peer_disconnected(client_node_id);
+	}
+
+	// The pruned request can't be answered anymore ...
+	let raw_opening_params = LSPS2RawOpeningFeeParams {
+		min_fee_msat: 100,
+		proportional: 21,
+		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+		min_lifetime: 144,
+		max_client_to_self_delay: 128,
+		min_payment_size_msat: 1,
+		max_payment_size_msat: 100_000_000,
+	};
+	let result = service_handler.opening_fee_params_generated(
+		&client_node_id,
+		last_request_id.unwrap(),
+		vec![raw_opening_params],
+	);
+	assert!(matches!(result, Err(APIError::APIMisuseError { .. })));
+
+	// ... but the pruned requests must not count towards the total number of pending requests,
+	// i.e., a different peer's `get_info` request is still accepted.
+	let secp = Secp256k1::new();
+	let other_sk = SecretKey::from_slice(&[42u8; 32]).unwrap();
+	let other_node_id = PublicKey::from_secret_key(&secp, &other_sk);
+
+	let _ = client_handler.request_opening_params(service_node_id, None);
+	let other_request_msg = get_lsps_message!(client_node, service_node_id);
+	service_node.liquidity_manager.handle_custom_message(other_request_msg, other_node_id).unwrap();
+
+	match service_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::GetInfo { .. }) => {},
+		_ => panic!("Unexpected event"),
+	}
+}
+
+#[test]
 fn invalid_token_flow() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
@@ -3575,13 +3642,21 @@ fn assert_negotiated_delay_limit_enforced(
 
 	let events = client_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
-	let temporary_channel_id = match &events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => *temporary_channel_id,
+	let (temporary_channel_id, inbound_channel_request_counter) = match &events[0] {
+		Event::OpenChannelRequest {
+			temporary_channel_id, inbound_channel_request_counter, ..
+		} => (*temporary_channel_id, *inbound_channel_request_counter),
 		other => panic!("Unexpected event: {:?}", other),
 	};
 	client_node
 		.node
-		.accept_inbound_channel(&temporary_channel_id, &service_node_id, user_channel_id, None)
+		.accept_inbound_channel(
+			&temporary_channel_id,
+			&service_node_id,
+			inbound_channel_request_counter,
+			user_channel_id,
+			None,
+		)
 		.unwrap_or_else(|e| panic!("accept_inbound_channel failed: {:?}", e));
 
 	let accept_channel =
@@ -3785,12 +3860,17 @@ fn create_channel_with_manual_broadcast(
 	let events = client_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			client_node
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&service_node_id,
+					*inbound_channel_request_counter,
 					user_channel_id,
 					TrustedChannelFeatures::ZeroConf,
 					None,

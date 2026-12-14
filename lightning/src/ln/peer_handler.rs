@@ -789,6 +789,20 @@ const OUTBOUND_BUFFER_SIZE_LIMIT_DROP_GOSSIP: usize = 64 * 1024 * 2;
 /// otherwise cause us to buffer an unbounded amount of data for a peer.
 const OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS: usize = OUTBOUND_BUFFER_SIZE_LIMIT_DROP_GOSSIP * 8;
 
+/// Once we've handled more than this many messages for a peer since the last `process_events`
+/// pass reached the per-peer loop, we stop handling messages for it, stashing any bytes the
+/// peer sends us until the next pass reaches the per-peer loop. Because the check runs after
+/// each message is handled, one message beyond this limit is still handled before the stash is
+/// created.
+///
+/// Message handlers, including third-party ones we don't control, may queue a nontrivial
+/// number of bytes in response to a single message, and a peer's reads are only paused once a
+/// `process_events` pass reaches the per-peer loop at its end. Without limiting the messages
+/// we'll handle between passes, a peer which sends us messages faster than we call
+/// `process_events` could thus cause us to buffer an unbounded amount of response data for
+/// it, amplifying the messages it sends us.
+const MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS: usize = 8;
+
 struct Peer {
 	channel_encryptor: PeerChannelEncryptor,
 	/// We cache a `NodeId` here to avoid serializing peers' keys every time we forward gossip
@@ -818,8 +832,12 @@ struct Peer {
 	pending_read_buffer: Vec<u8>,
 	pending_read_buffer_pos: usize,
 	pending_read_is_header: bool,
-	/// Bytes read from this peer which we have not yet processed because its outbound buffer
-	/// grew too large.
+	/// Bytes read from this peer which we have not yet processed, either because its outbound
+	/// buffer grew too large, because we've handled more than
+	/// `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS` messages for it since the last
+	/// `process_events` pass, or because a gossip message from it was parked in
+	/// `stashed_gossip_msg` while the routing message handler's processing queue was backlogged.
+	/// Bytes read from the peer while this is set are appended here.
 	stashed_read_data: Option<Vec<u8>>,
 	/// A gossip message which we declined to process because the routing message handler's
 	/// processing queue was high, to be handled once the queue has drained, stored as the
@@ -829,6 +847,10 @@ struct Peer {
 	/// have been processed.
 	stashed_gossip_msg: Option<Vec<u8>>,
 	stashed_read_processing: bool,
+	/// The number of messages we've handled for this peer since the last `process_events` pass
+	/// reached the per-peer loop, where it is reset, used to enforce
+	/// `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS`.
+	msgs_handled_since_process_events: usize,
 
 	sync_status: InitSyncTracker,
 
@@ -944,6 +966,15 @@ impl Peer {
 	/// Returns whether this peer's outbound buffers are full and we should drop gossip broadcasts.
 	fn buffer_full_drop_gossip_broadcast(&self) -> bool {
 		self.total_outbound_buffered() > OUTBOUND_BUFFER_SIZE_LIMIT_DROP_GOSSIP
+	}
+
+	/// Returns whether this peer has stashed read bytes which the next `process_events` pass
+	/// will pick up and process, i.e. its stash is not being held back by a full outbound
+	/// buffer or a gossip message parked awaiting a routing handler drain.
+	fn has_processable_stashed_reads(&self) -> bool {
+		self.stashed_read_data.is_some()
+			&& self.stashed_gossip_msg.is_none()
+			&& self.total_outbound_buffered() < OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS
 	}
 
 	fn set_their_node_id(&mut self, node_id: PublicKey) {
@@ -1470,6 +1501,7 @@ impl<
 					stashed_read_data: None,
 					stashed_gossip_msg: None,
 					stashed_read_processing: false,
+					msgs_handled_since_process_events: 0,
 
 					sync_status: InitSyncTracker::NoSyncRequested,
 
@@ -1534,6 +1566,7 @@ impl<
 					stashed_read_data: None,
 					stashed_gossip_msg: None,
 					stashed_read_processing: false,
+					msgs_handled_since_process_events: 0,
 
 					sync_status: InitSyncTracker::NoSyncRequested,
 
@@ -1766,7 +1799,10 @@ impl<
 	/// Process messages which were previously stashed for this peer, either because its outbound
 	/// buffer grew too large or because the routing message handler's processing queue was high
 	/// when a gossip message was read.
-	fn process_stashed_read_bytes(&self, peer_descriptor: &mut Descriptor) {
+	///
+	/// Returns whether the peer still has stashed read bytes which the next `process_events`
+	/// pass will pick up and process.
+	fn process_stashed_read_bytes(&self, peer_descriptor: &mut Descriptor) -> bool {
 		let stash = match self.peers.read().unwrap().get(peer_descriptor) {
 			Some(peer_mutex) => {
 				let mut peer = peer_mutex.lock().unwrap();
@@ -1774,9 +1810,9 @@ impl<
 				peer.stashed_read_processing = stash.is_some();
 				stash
 			},
-			None => return,
+			None => return false,
 		};
-		let Some(stash) = stash else { return };
+		let Some(stash) = stash else { return false };
 		let res = match self.do_read_event(peer_descriptor, &stash) {
 			Ok(res) => Ok(res),
 			Err(e) => {
@@ -1797,6 +1833,9 @@ impl<
 			if res.is_ok() {
 				self.do_attempt_write_data(peer_descriptor, &mut *peer, false);
 			}
+			peer.has_processable_stashed_reads()
+		} else {
+			false
 		}
 	}
 
@@ -1841,6 +1880,16 @@ impl<
 
 		if let Some(peer_mutex) = peers.get(peer_descriptor) {
 			let mut read_pos = 0;
+			macro_rules! stash_remaining_read_bytes {
+				($peer: expr) => {{
+					let peer = $peer;
+					let mut remaining = data[read_pos..].to_vec();
+					if let Some(deferred) = peer.stashed_read_data.take() {
+						remaining.extend_from_slice(&deferred);
+					}
+					peer.stashed_read_data = Some(remaining);
+				}};
+			}
 			// When a gossip message was stashed because the routing message handler's processing
 			// queue was high, it is handled on the first iteration of this loop, before any
 			// stashed bytes, so we run the loop once even if there are no stashed bytes.
@@ -2160,11 +2209,7 @@ impl<
 								if let Some(plaintext) = stashed_gossip_msg {
 									log_gossip!(logger, "Routing message handler processing queue is high, stashing gossip message");
 									peer.stashed_gossip_msg = Some(plaintext);
-									let mut remaining = data[read_pos..].to_vec();
-									if let Some(deferred) = peer.stashed_read_data.take() {
-										remaining.extend_from_slice(&deferred);
-									}
-									peer.stashed_read_data = Some(remaining);
+									stash_remaining_read_bytes!(peer);
 									self.gossip_blocked_peers
 										.lock()
 										.unwrap()
@@ -2192,6 +2237,7 @@ impl<
 						Ok(None) => {},
 					}
 					let peer = &mut *peer_mutex.lock().unwrap();
+					peer.msgs_handled_since_process_events += 1;
 					if peer.total_outbound_buffered() > OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS {
 						let logger = WithContext::from(
 							&self.logger,
@@ -2200,11 +2246,14 @@ impl<
 							None,
 						);
 						log_trace!(logger, "Outbound buffer for peer exceeds the size limit, stashing remaining read bytes");
-						let mut remaining = data[read_pos..].to_vec();
-						if let Some(deferred) = peer.stashed_read_data.take() {
-							remaining.extend_from_slice(&deferred);
-						}
-						peer.stashed_read_data = Some(remaining);
+						stash_remaining_read_bytes!(peer);
+						break;
+					} else if peer.msgs_handled_since_process_events
+						> MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS
+					{
+						log_trace!(logger, "Handled more than {} messages for this peer since the last process_events pass, stashing remaining read bytes",
+							MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS);
+						stash_remaining_read_bytes!(peer);
 						break;
 					}
 				}
@@ -3586,6 +3635,7 @@ impl<
 
 				for (descriptor, peer_mutex) in peers.iter() {
 					let mut peer = peer_mutex.lock().unwrap();
+					peer.msgs_handled_since_process_events = 0;
 					if flush_read_disabled {
 						peer.received_channel_gossip_since_backlogged = false;
 					}
@@ -3599,12 +3649,7 @@ impl<
 							continue;
 						}
 					}
-					if peer.total_outbound_buffered() < OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS
-						&& peer.stashed_read_data.is_some()
-						// Peers which are blocked on gossip processing are handled via the
-						// `gossip_blocked_peers` queue below, in the order they became blocked.
-						&& peer.stashed_gossip_msg.is_none()
-					{
+					if peer.has_processable_stashed_reads() {
 						stashed_reads.push((*descriptor).clone());
 					}
 				}
@@ -3637,8 +3682,14 @@ impl<
 				}
 			}
 
+			// If a peer still has stashed read bytes which we can process, we hit the
+			// per-peer message budget while replaying its stash. Rather than sitting on
+			// those bytes until the next `process_events` call, go around again, which
+			// resets the budget and fetches any messages the handlers queued in response
+			// to the ones we just handled.
+			let mut peer_with_stashed_reads = false;
 			for mut descriptor in stashed_reads {
-				self.process_stashed_read_bytes(&mut descriptor);
+				peer_with_stashed_reads |= self.process_stashed_read_bytes(&mut descriptor);
 			}
 
 			while !self.message_handler.route_handler.processing_queue_high() {
@@ -3646,12 +3697,14 @@ impl<
 					Some(descriptor) => descriptor,
 					None => break,
 				};
-				self.process_stashed_read_bytes(&mut descriptor);
+				peer_with_stashed_reads |= self.process_stashed_read_bytes(&mut descriptor);
 			}
 
-			if self.event_processing_state.fetch_sub(1, Ordering::AcqRel) != 1 {
-				// If another thread incremented the state while we were running we should go
-				// around again, but only once.
+			if peer_with_stashed_reads
+				|| self.event_processing_state.fetch_sub(1, Ordering::AcqRel) != 1
+			{
+				// Go around again if another thread incremented the state while we were
+				// running, or if a peer is only limited by the per-peer message budget.
 				self.event_processing_state.store(1, Ordering::Release);
 				continue;
 			}
@@ -3665,6 +3718,7 @@ impl<
 	}
 
 	fn do_disconnect(&self, mut descriptor: Descriptor, peer: &Peer, reason: &'static str) {
+		self.gossip_blocked_peers.lock().unwrap().retain(|queued| queued != &descriptor);
 		if !peer.handshake_complete() {
 			log_trace!(
 				self.logger,
@@ -3694,6 +3748,7 @@ impl<
 	fn disconnect_event_internal(&self, descriptor: &Descriptor, reason: &'static str) {
 		let mut peers = self.peers.write().unwrap();
 		let peer_option = peers.remove(descriptor);
+		self.gossip_blocked_peers.lock().unwrap().retain(|queued| queued != descriptor);
 		match peer_option {
 			None => {
 				// This is most likely a simple race condition where the user found that the socket
@@ -4707,11 +4762,13 @@ mod tests {
 		}
 
 		// Check that each peer has received the expected number of channel updates and channel
-		// announcements.
+		// announcements. Note that A will have stashed part of B's backfill, as B sends it more
+		// than `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS` messages per iteration, so B lags
+		// behind A by several channels at this point.
 		assert_eq!(cfgs[0].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 108);
 		assert_eq!(cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 54);
-		assert_eq!(cfgs[1].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 108);
-		assert_eq!(cfgs[1].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 54);
+		assert_eq!(cfgs[1].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 90);
+		assert_eq!(cfgs[1].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 46);
 	}
 
 	#[test]
@@ -4759,25 +4816,34 @@ mod tests {
 
 		let (mut fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
 
-		// Iterate a handful of times to exchange some messages
-		for _ in 0..150 {
+		// Exchange messages until B has backfilled announcements up to at least SCID 150. Note
+		// that a peer which is sent more than `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS`
+		// messages stashes some of them for a few passes, and may have nothing queued for us to
+		// read in a given iteration while it does.
+		let mut iterations = 0;
+		loop {
+			iterations += 1;
+			assert!(iterations < 1000, "Backfill did not reach SCID 150");
+
 			peers[1].process_events();
 			let a_read_data = fd_b.outbound_data.lock().unwrap().split_off(0);
-			assert!(!a_read_data.is_empty());
-
-			peers[0].read_event(&mut fd_a, &a_read_data).unwrap();
+			if !a_read_data.is_empty() {
+				peers[0].read_event(&mut fd_a, &a_read_data).unwrap();
+			}
 			peers[0].process_events();
 
 			let b_read_data = fd_a.outbound_data.lock().unwrap().split_off(0);
-			assert!(!b_read_data.is_empty());
-			peers[1].read_event(&mut fd_b, &b_read_data).unwrap();
+			if !b_read_data.is_empty() {
+				peers[1].read_event(&mut fd_b, &b_read_data).unwrap();
+			}
 
-			peers[0].process_events();
-			assert_eq!(
-				fd_a.outbound_data.lock().unwrap().len(),
-				0,
-				"Until A receives data, it shouldn't send more messages"
-			);
+			let peer_lock = peers[1].peers.read().unwrap();
+			if matches!(
+				peer_lock.get(&fd_b).unwrap().lock().unwrap().sync_status,
+				InitSyncTracker::ChannelsSyncing(scid) if scid > 150
+			) {
+				break;
+			}
 		}
 
 		// Forward one more gossip backfill message but don't flush it so that we can examine the
@@ -5182,6 +5248,160 @@ mod tests {
 			assert!(peer.stashed_read_data.is_none());
 			assert!(!peer.sent_pause_read);
 		}
+		drain_queues!();
+	}
+
+	#[test]
+	fn test_msgs_handled_per_peer_limit_between_process_events() {
+		use crate::routing::test_utils::channel_announcement;
+		use lightning_types::features::ChannelFeatures;
+
+		// Simple test which checks that we stop processing messages for a peer, stashing the
+		// remaining read bytes, once we've handled more than
+		// `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS` messages for it since the last
+		// `process_events` pass, and that the stashed messages are handled with a fresh budget
+		// in the next pass.
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let (mut fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+
+		macro_rules! drain_queues {
+			() => {
+				loop {
+					peers[0].process_events();
+					peers[1].process_events();
+
+					let msg = fd_a.outbound_data.lock().unwrap().split_off(0);
+					if !msg.is_empty() {
+						peers[1].read_event(&mut fd_b, &msg).unwrap();
+						continue;
+					}
+					let msg = fd_b.outbound_data.lock().unwrap().split_off(0);
+					if !msg.is_empty() {
+						peers[0].read_event(&mut fd_a, &msg).unwrap();
+						continue;
+					}
+					break;
+				}
+			};
+		}
+		drain_queues!();
+
+		let secp_ctx = Secp256k1::new();
+		let key = SecretKey::from_slice(&[1; 32]).unwrap();
+		// The message buffer size is the message length plus two 16-byte MACs plus a 2-byte
+		// length and 2-byte type.
+		let encoded_size = channel_announcement(&key, &key, ChannelFeatures::empty(), 0, &secp_ctx)
+			.serialized_length()
+			+ 16 * 2 + 2
+			+ 2;
+		let msgs_per_pass = MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS + 1;
+		let msgs_stashed = 7;
+
+		// We encrypt the announcements with B's channel encryptor ourselves rather than sending
+		// them through B's outbound buffer, which would rate-limit us to
+		// `BUFFER_DRAIN_MSGS_PER_TICK` messages per `process_events` pass.
+		macro_rules! deliver_announcements {
+			($scid_base: expr, $count: expr) => {{
+				let mut read_data = Vec::new();
+				{
+					let peer_b_lock = peers[1].peers.read().unwrap();
+					let mut peer = peer_b_lock.get(&fd_b).unwrap().lock().unwrap();
+					for scid in $scid_base..$scid_base + $count as u64 {
+						let msg: wire::Message<()> =
+							Message::ChannelAnnouncement(channel_announcement(
+								&key,
+								&key,
+								ChannelFeatures::empty(),
+								scid,
+								&secp_ctx,
+							));
+						let encrypted = peer
+							.channel_encryptor
+							.encrypt_message(msg)
+							.expect("Failed to encrypt announcement");
+						read_data.extend_from_slice(&encrypted);
+					}
+				}
+				assert_eq!(read_data.len(), $count * encoded_size);
+				peers[0].read_event(&mut fd_a, &read_data).unwrap();
+			}};
+		}
+
+		// Handle exactly `msgs_per_pass` messages in one read, exhausting the budget. No bytes
+		// remain to stash, but the empty stash still stops us from handling any further messages
+		// for the peer until the next `process_events` pass.
+		deliver_announcements!(0, msgs_per_pass);
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert_eq!(peer.msgs_handled_since_process_events, msgs_per_pass);
+			assert_eq!(
+				cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
+				msgs_per_pass
+			);
+			assert!(peer.stashed_read_data.as_ref().unwrap().is_empty());
+		}
+
+		// The next `process_events` pass reaches the per-peer loop, resetting the budget and
+		// processing the (empty) stash, resuming reads.
+		peers[0].process_events();
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert!(peer.stashed_read_data.is_none());
+			assert_eq!(peer.msgs_handled_since_process_events, 0);
+			assert!(!peer.sent_pause_read);
+		}
+		assert_eq!(cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed), msgs_per_pass);
+
+		// Now handle more than the budget worth of messages in one read; the excess messages
+		// are stashed until the next pass, which handles them with a fresh budget.
+		deliver_announcements!(msgs_per_pass as u64, msgs_per_pass + msgs_stashed);
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert_eq!(peer.msgs_handled_since_process_events, msgs_per_pass);
+			assert_eq!(
+				cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
+				msgs_per_pass * 2
+			);
+			assert_eq!(peer.stashed_read_data.as_ref().unwrap().len(), msgs_stashed * encoded_size);
+		}
+		peers[0].process_events();
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert!(peer.stashed_read_data.is_none());
+			assert_eq!(peer.msgs_handled_since_process_events, msgs_stashed);
+			assert!(!peer.sent_pause_read);
+		}
+		assert_eq!(
+			cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
+			msgs_per_pass * 2 + msgs_stashed
+		);
+
+		// Now deliver enough messages that replaying the stash takes more than one pass'
+		// budget. A single `process_events` call should go around again until the stash is
+		// fully drained, fetching the handlers' queued messages each pass, rather than
+		// leaving the excess stashed until the next call.
+		peers[0].process_events(); // reset the message budget ahead of the delivery below
+		deliver_announcements!(
+			(msgs_per_pass * 2 + msgs_stashed) as u64,
+			msgs_per_pass * 2 + msgs_stashed
+		);
+		peers[0].process_events();
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert!(peer.stashed_read_data.is_none());
+			assert_eq!(peer.msgs_handled_since_process_events, msgs_stashed);
+			assert!(!peer.sent_pause_read);
+		}
+		assert_eq!(
+			cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
+			(msgs_per_pass * 2 + msgs_stashed) * 2
+		);
 		drain_queues!();
 	}
 

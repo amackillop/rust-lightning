@@ -127,6 +127,7 @@ use crate::types::features::{
 };
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::types::string::UntrustedString;
+use crate::util::atomic_counter::AtomicCounter;
 use crate::util::config::{
 	ChannelConfig, ChannelConfigOverrides, ChannelConfigUpdate, HTLCInterceptionFlags, UserConfig,
 };
@@ -1352,7 +1353,10 @@ impl ClaimablePayment {
 
 	/// Returns the total counterparty skimmed fee across all HTLCs.
 	fn total_counterparty_skimmed_msat(&self) -> u64 {
-		self.htlcs.iter().map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0)).sum()
+		self.htlcs
+			.iter()
+			.map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0))
+			.fold(0, u64::saturating_add)
 	}
 }
 
@@ -1460,7 +1464,11 @@ impl ClaimablePayments {
 	/// failed by the caller as they will not be in either [`Self::claimable_payments`] or
 	/// [`Self::pending_claiming_payments`].
 	///
-	/// If `custom_tlvs_known` is true, and a matching payment is found, it will always be moved.
+	/// If the payment's HTLC set is incomplete (e.g. because MPP parts have been failed back
+	/// after their claim deadline or have not yet arrived), the payment is left in
+	/// [`Self::claimable_payments`] untouched and `Err(Vec::new())` is returned. This ensures
+	/// the HTLCs we do have can still be claimed once the payment completes, or otherwise time
+	/// out normally.
 	///
 	/// If no payment is found, `Err(Vec::new())` is returned.
 	#[rustfmt::skip]
@@ -1468,11 +1476,11 @@ impl ClaimablePayments {
 		&mut self, payment_hash: PaymentHash, node_signer: &S, logger: &L,
 		inbound_payment_id_secret: &[u8; 32], custom_tlvs_known: bool,
 	) -> Result<(Vec<ClaimableHTLC>, ClaimingPayment), Vec<ClaimableHTLC>> {
-		match self.claimable_payments.remove(&payment_hash) {
-			Some(payment) => {
+		match self.claimable_payments.entry(payment_hash) {
+			hash_map::Entry::Occupied(entry) => {
 				let mut receiver_node_id = node_signer.get_node_id(Recipient::Node)
 					.expect("Failed to get node_id for node recipient");
-				for htlc in payment.htlcs.iter() {
+				for htlc in entry.get().htlcs.iter() {
 					if htlc.mpp_part.prev_hop.phantom_shared_secret.is_some() {
 						let phantom_pubkey = node_signer.get_node_id(Recipient::PhantomNode)
 							.expect("Failed to get node_id for phantom node recipient");
@@ -1481,13 +1489,26 @@ impl ClaimablePayments {
 					}
 				}
 
-				let custom_tlvs = &payment.onion_fields.custom_tlvs;
+				let custom_tlvs = &entry.get().onion_fields.custom_tlvs;
 				if !custom_tlvs_known && custom_tlvs.iter().any(|(typ, _)| typ % 2 == 0) {
 					log_info!(logger, "Rejecting payment with payment hash {} as we cannot accept payment with unknown even TLVs: {}",
 						&payment_hash, log_iter!(custom_tlvs.iter().map(|(typ, _)| typ).filter(|typ| *typ % 2 == 0)));
-					return Err(payment.htlcs);
+					return Err(entry.remove().htlcs);
 				}
 
+				let expected_amt_msat =
+					entry.get().htlcs.first().map(|htlc| htlc.mpp_part.total_value_received);
+				let amt_msat_sum: u64 = entry.get().htlcs.iter().map(|htlc| htlc.mpp_part.value).sum();
+				let parts_agree = entry.get().htlcs.iter().all(|htlc| {
+					Some(htlc.mpp_part.total_value_received) == expected_amt_msat
+				});
+				if expected_amt_msat != Some(Some(amt_msat_sum)) || !parts_agree {
+					log_info!(logger, "Refusing to claim an incomplete payment, expected {} msat, had {} available to claim.",
+						expected_amt_msat.map(|amt| amt.unwrap_or(0)).unwrap_or(0), amt_msat_sum);
+					return Err(Vec::new());
+				}
+
+				let payment = entry.remove();
 				let payment_id = payment.inbound_payment_id(inbound_payment_id_secret);
 				let claiming_payment = self.pending_claiming_payments
 					.entry(payment_hash)
@@ -1523,7 +1544,7 @@ impl ClaimablePayments {
 
 				Ok((payment.htlcs, claiming_payment))
 			},
-			None => Err(Vec::new())
+			hash_map::Entry::Vacant(_) => Err(Vec::new())
 		}
 	}
 }
@@ -1988,6 +2009,7 @@ pub(super) enum OpenChannelMessageRef<'a> {
 pub(super) struct InboundChannelRequest {
 	/// The original OpenChannel message.
 	pub open_channel_msg: OpenChannelMessage,
+	pub counter: u64,
 	/// The number of ticks remaining before the request expires.
 	pub ticks_remaining: i32,
 }
@@ -2398,7 +2420,9 @@ impl<
 /// # let error_message = "Channel force-closed";
 /// channel_manager.process_pending_events(&|event| {
 ///     match event {
-///         Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, ..  } => {
+///         Event::OpenChannelRequest {
+///             temporary_channel_id, counterparty_node_id, inbound_channel_request_counter, ..
+///         } => {
 ///             if !is_trusted(counterparty_node_id) {
 ///                 match channel_manager.force_close_broadcasting_latest_txn(
 ///                     &temporary_channel_id, &counterparty_node_id, error_message.to_string()
@@ -2411,7 +2435,8 @@ impl<
 ///
 ///             let user_channel_id = 43;
 ///             match channel_manager.accept_inbound_channel(
-///                 &temporary_channel_id, &counterparty_node_id, user_channel_id, None
+///                 &temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter,
+///                 user_channel_id, None
 ///             ) {
 ///                 Ok(()) => println!("Accepting channel {}", temporary_channel_id),
 ///                 Err(e) => println!("Error accepting channel {}: {:?}", temporary_channel_id, e),
@@ -3051,6 +3076,10 @@ pub struct ChannelManager<
 	pub(crate) pending_events: Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>,
 
 	pending_events_processor: AtomicU32,
+
+	/// Source of the counters handed out in [`events::Event::OpenChannelRequest`] to tie an
+	/// inbound channel request to the event it was announced in and the response to that event.
+	inbound_channel_request_counter: AtomicCounter,
 
 	/// A simple atomic flag to ensure only one task at a time can be processing HTLC forwards via
 	/// [`Self::process_pending_htlc_forwards`].
@@ -3946,15 +3975,16 @@ impl<
 		let expanded_inbound_key = node_signer.get_expanded_key();
 		let our_network_pubkey = node_signer.get_node_id(Recipient::Node).unwrap();
 
+		let chain_hash = ChainHash::using_genesis_block(params.network);
 		let flow = OffersMessageFlow::new(
-			ChainHash::using_genesis_block(params.network), params.best_block,
+			chain_hash, params.best_block,
 			our_network_pubkey, current_timestamp, expanded_inbound_key,
 			node_signer.get_receive_auth_key(), secp_ctx.clone(), message_router, logger.clone(),
 		);
 
 		ChannelManager {
 			config: RwLock::new(config),
-			chain_hash: ChainHash::using_genesis_block(params.network),
+			chain_hash,
 			fee_estimator: LowerBoundedFeeEstimator::new(fee_est),
 			chain_monitor,
 			tx_broadcaster,
@@ -3964,7 +3994,7 @@ impl<
 			best_block: RwLock::new(params.best_block),
 
 			outbound_scid_aliases: Mutex::new(new_hash_set()),
-			pending_outbound_payments: OutboundPayments::new(new_hash_map()),
+			pending_outbound_payments: OutboundPayments::new(chain_hash, new_hash_map()),
 			forward_htlcs: Mutex::new(new_hash_map()),
 			decode_update_add_htlcs: Mutex::new(new_hash_map()),
 			claimable_payments: Mutex::new(ClaimablePayments { claimable_payments: new_hash_map(), pending_claiming_payments: new_hash_map() }),
@@ -3990,6 +4020,7 @@ impl<
 
 			pending_events: Mutex::new(VecDeque::new()),
 			pending_events_processor: AtomicU32::new(0),
+			inbound_channel_request_counter: AtomicCounter::new(),
 			pending_htlc_forwards_processor: AtomicBool::new(false),
 			pending_background_events: Mutex::new(Vec::new()),
 			total_consistency_lock: RwLock::new(()),
@@ -5058,6 +5089,14 @@ impl<
 		convert_channel_err_internal(err, chan_id, |reason, msg| {
 			let logger = WithChannelContext::from(&self.logger, &chan.context, None);
 
+			// If the initial `ChannelMonitor` persistence is still pending we can't track the
+			// closing `ChannelMonitorUpdate` as in-flight below. Until we process background
+			// events on startup this cannot be the case as all channels we loaded have a
+			// persisted `ChannelMonitor` (even if they have yet to be told), and the closing
+			// update is queued as a background event which relies on it being tracked.
+			let initial_mon_persist_pending = chan.is_awaiting_initial_mon_persist()
+				&& self.background_events_processed_since_startup.load(Ordering::Acquire);
+
 			let mut shutdown_res = if let Some(res) = coop_close_shutdown_res {
 				res
 			} else {
@@ -5075,6 +5114,21 @@ impl<
 					chan.context.get_counterparty_node_id(),
 					update,
 				);
+				if initial_mon_persist_pending {
+					// The closing update was handed to the `chain::Watch` above so that the
+					// `ChannelMonitor` it holds gets closed, but we don't track it as in-flight.
+					// If we restart before the initial `ChannelMonitor` persistence completes
+					// there is no `ChannelMonitor` to replay it against, which we'd have to
+					// treat as a lost `ChannelMonitor` and refuse to load, rather than forgetting
+					// the channel like we do for one which is still open. If the initial
+					// `ChannelMonitor` is persisted but the update is not, we'll see a
+					// `ChannelMonitor` without a channel on startup and close it again.
+					log_debug!(
+						logger,
+						"Not tracking closing update, initial ChannelMonitor persistence is pending"
+					);
+					in_flight_monitor_updates.remove(&chan_id);
+				}
 			}
 			// If there's a possibility that we need to generate further monitor updates for this
 			// channel, we need to store the last update_id of it. However, we don't want to insert
@@ -6065,10 +6119,12 @@ impl<
 	/// # Avoiding Duplicate Payments
 	///
 	/// If a pending payment is currently in-flight with the same [`PaymentId`] provided, this
-	/// method will error with [`RetryableSendFailure::DuplicatePayment`]. Note, however, that once a
-	/// payment is no longer pending (either via [`ChannelManager::abandon_payment`], or handling of
-	/// an [`Event::PaymentSent`] or [`Event::PaymentFailed`]) LDK will not stop you from sending a
-	/// second payment with the same [`PaymentId`].
+	/// method will error with [`RetryableSendFailure::DuplicatePayment`]. Once a payment is no
+	/// longer pending (either via [`ChannelManager::abandon_payment`], or handling of an
+	/// [`Event::PaymentSent`] or [`Event::PaymentFailed`]), LDK will not stop you from sending a
+	/// second payment with the same [`PaymentId`]. However, a [`PaymentId`] must only be reused to
+	/// retry the same payment after an [`Event::PaymentFailed`], never for a different payment or
+	/// after an [`Event::PaymentSent`], as LDK may otherwise pay the wrong payment.
 	///
 	/// Thus, in order to ensure duplicate payments are not sent, you should implement your own
 	/// tracking of payments, including state to indicate once a payment has completed. Because you
@@ -6175,7 +6231,8 @@ impl<
 	/// Pays a [`Bolt11Invoice`] associated with the `payment_id`. See [`Self::send_payment`] for more info.
 	///
 	/// # Payment Id
-	/// The invoice's `payment_hash().0` serves as a reliable choice for the `payment_id`.
+	/// The invoice's `payment_hash().0` serves as a reliable choice for the `payment_id`. See
+	/// [Avoiding Duplicate Payments] for when a `payment_id` may be reused.
 	///
 	/// # Handling Invoice Amounts
 	/// Some invoices require a specific minimum amount (which can be fetched with
@@ -6194,6 +6251,9 @@ impl<
 	///
 	/// If these conditions aren’t met, the function will return [`Bolt11PaymentError::InvalidAmount`].
 	///
+	/// If the invoice is for a network other than the one we are operating on, the function will
+	/// return [`Bolt11PaymentError::UnsupportedChain`].
+	///
 	/// # Custom Routing Parameters
 	/// Users can customize routing parameters via [`RouteParametersConfig`].
 	/// To use default settings, call the function with [`RouteParametersConfig::default`].
@@ -6203,6 +6263,8 @@ impl<
 	/// resolve payment instructions strings (e.g. from QR codes, link opens, pasted instructions,
 	/// or typed instructions) into payment instructions and use this when the instructions resolve
 	/// to a BOLT 11 invoice.
+	///
+	/// [Avoiding Duplicate Payments]: #avoiding-duplicate-payments
 	pub fn pay_for_bolt11_invoice(
 		&self, invoice: &Bolt11Invoice, payment_id: PaymentId, amount_msats: Option<u64>,
 		optional_params: OptionalBolt11PaymentParams,
@@ -6305,17 +6367,20 @@ impl<
 	/// the payment has been abandoned (e.g. after the retry limit is reached and an
 	/// [`Event::PaymentFailed`] is generated), it can be retried by calling this method again with a
 	/// fresh `payment_id`; reusing the same `payment_id` while the payment is still pending returns
-	/// [`Bolt12PaymentError::DuplicateInvoice`].
+	/// [`Bolt12PaymentError::DuplicateInvoice`]. See [Avoiding Duplicate Payments] for when a
+	/// `payment_id` may be reused.
 	///
 	/// Returns [`Bolt12PaymentError::DuplicateInvoice`] if a payment with the given `payment_id`
-	/// is already pending, or [`Bolt12PaymentError::InvalidAmount`] if the requested amount is
-	/// zero, exceeds the invoice amount, or is below the invoice amount on an invoice that does
-	/// not support basic MPP.
+	/// is already pending, [`Bolt12PaymentError::UnsupportedChain`] if the invoice is for a chain
+	/// other than the one this node operates on, or [`Bolt12PaymentError::InvalidAmount`] if the
+	/// requested amount is zero, exceeds the invoice amount, or is below the invoice amount on an
+	/// invoice that does not support basic MPP.
 	///
 	/// Either [`Event::PaymentSent`] or [`Event::PaymentFailed`] will be generated once the
 	/// payment completes.
 	///
 	/// [`ExpandedKey`]: crate::ln::inbound_payment::ExpandedKey
+	/// [Avoiding Duplicate Payments]: #avoiding-duplicate-payments
 	pub fn pay_for_bolt12_invoice(
 		&self, invoice: &Bolt12Invoice, payment_id: PaymentId,
 		optional_params: OptionalBolt12PaymentParams,
@@ -6557,9 +6622,11 @@ impl<
 	///
 	/// # Requested Invoices
 	///
-	/// In the case of paying a [`Bolt12Invoice`] via [`ChannelManager::pay_for_offer`], abandoning
-	/// the payment prior to receiving the invoice will result in an [`Event::PaymentFailed`] and
-	/// prevent any attempts at paying it once received.
+	/// In the case of paying a [`Bolt12Invoice`] via [`ChannelManager::pay_for_offer`] or
+	/// [`ChannelManager::create_refund_builder`], abandoning the payment prior to receiving the
+	/// invoice will result in an [`Event::PaymentFailed`]. The invoice will not be paid once
+	/// received unless the [`PaymentId`] has since been reused; see [Avoiding Duplicate Payments]
+	/// for when that is allowed.
 	///
 	/// # Restart Behavior
 	///
@@ -6567,6 +6634,7 @@ impl<
 	/// [`ChannelManager`], another [`Event::PaymentFailed`] may be generated.
 	///
 	/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
+	/// [Avoiding Duplicate Payments]: #avoiding-duplicate-payments
 	pub fn abandon_payment(&self, payment_id: PaymentId) {
 		self.abandon_payment_with_reason(payment_id, PaymentFailureReason::UserAbandoned)
 	}
@@ -10212,43 +10280,8 @@ impl<
 		};
 		debug_assert!(!sources.is_empty());
 
-		// Just in case one HTLC has been failed between when we generated the `PaymentClaimable`
-		// and when we got here we need to check that the amount we're about to claim matches the
-		// amount we told the user in the last `PaymentClaimable`. We also do a sanity-check that
-		// the MPP parts all have the same `total_msat`.
-		let mut claimable_amt_msat = 0;
-		let mut expected_amt_msat = None;
-		let mut valid_mpp = true;
 		let mut errs = Vec::new();
-		let per_peer_state = self.per_peer_state.read().unwrap();
-		for htlc in sources.iter() {
-			if expected_amt_msat.is_some()
-				&& expected_amt_msat != htlc.mpp_part.total_value_received
-			{
-				log_error!(self.logger, "Somehow ended up with an MPP payment with different received total amounts - this should not be reachable!");
-				debug_assert!(false);
-				valid_mpp = false;
-				break;
-			}
-			expected_amt_msat = htlc.mpp_part.total_value_received;
-			claimable_amt_msat += htlc.mpp_part.value;
-		}
-		mem::drop(per_peer_state);
-		if sources.is_empty() || expected_amt_msat.is_none() {
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
-			log_info!(
-				self.logger,
-				"Attempted to claim an incomplete payment which no longer had any available HTLCs!"
-			);
-			return;
-		}
-		if claimable_amt_msat != expected_amt_msat.unwrap() {
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
-			log_info!(self.logger, "Attempted to claim an incomplete payment, expected {} msat, had {} available to claim.",
-				expected_amt_msat.unwrap(), claimable_amt_msat);
-			return;
-		}
-		if valid_mpp {
+		{
 			let mpp_parts: Vec<_> = sources
 				.iter()
 				.filter_map(|htlc| {
@@ -10335,21 +10368,6 @@ impl<
 					},
 				);
 			}
-		} else {
-			for htlc in sources {
-				let err_data = invalid_payment_err_data(
-					htlc.mpp_part.value,
-					self.best_block.read().unwrap().height,
-				);
-				let source = HTLCSource::PreviousHopData(htlc.mpp_part.prev_hop);
-				let reason = HTLCFailReason::reason(
-					LocalHTLCFailureReason::IncorrectPaymentDetails,
-					err_data,
-				);
-				let receiver = HTLCHandlingFailureType::Receive { payment_hash };
-				self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, receiver, None);
-			}
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
 		}
 
 		// Now we can handle any errors which were generated.
@@ -10901,7 +10919,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								htlc_claim_value_msat.unwrap(), event_prev_hop_data.channel_id);
 						}
 						debug_assert!(
-							skimmed_fee_msat <= total_fee_earned_msat,
+							total_fee_earned_msat.is_none()
+								|| skimmed_fee_msat <= total_fee_earned_msat,
 							"skimmed_fee_msat must always be included in total_fee_earned_msat"
 						);
 						let prev_htlc_amount_msat =
@@ -12011,6 +12030,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// and the `counterparty_node_id` parameter is the id of the peer which has requested to open
 	/// the channel.
 	///
+	/// The `inbound_channel_request_counter` parameter identifies the specific request being
+	/// accepted, and must be the value the handled [`Event::OpenChannelRequest`] was generated
+	/// with, passed back unmodified. A counterparty may withdraw a channel request and re-use its
+	/// `temporary_channel_id` for a different request while the event is still pending; accepting
+	/// with any other counter than the event's will fail, ensuring only the request the user was
+	/// actually shown can be accepted.
+	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
 	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
@@ -12027,11 +12053,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// [`Event::ChannelClosed::user_channel_id`]: events::Event::ChannelClosed::user_channel_id
 	pub fn accept_inbound_channel(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		user_channel_id: u128, config_overrides: Option<ChannelConfigOverrides>,
+		inbound_channel_request_counter: u64, user_channel_id: u128,
+		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
+			inbound_channel_request_counter,
 			None,
 			user_channel_id,
 			config_overrides,
@@ -12043,6 +12071,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// zero-conf and zero-reserve features to be set for the channel, see a description of these
 	/// features in [`TrustedChannelFeatures`].
 	///
+	/// The `inbound_channel_request_counter` parameter must be the value the handled
+	/// [`Event::OpenChannelRequest`] was generated with, passed back unmodified. See
+	/// [`ChannelManager::accept_inbound_channel`] for details.
+	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
 	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
@@ -12051,12 +12083,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// [`Event::ChannelClosed::user_channel_id`]: events::Event::ChannelClosed::user_channel_id
 	pub fn accept_inbound_channel_from_trusted_peer(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		user_channel_id: u128, trusted_channel_features: TrustedChannelFeatures,
+		inbound_channel_request_counter: u64, user_channel_id: u128,
+		trusted_channel_features: TrustedChannelFeatures,
 		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
+			inbound_channel_request_counter,
 			Some(trusted_channel_features),
 			user_channel_id,
 			config_overrides,
@@ -12066,6 +12100,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// TODO(dual_funding): Allow contributions, pass intended amount and inputs
 	fn do_accept_inbound_channel(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		inbound_channel_request_counter: u64,
 		trusted_channel_features: Option<TrustedChannelFeatures>, user_channel_id: u128,
 		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
@@ -12097,12 +12132,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			Self::unfunded_channel_count(peer_state, self.best_block.read().unwrap().height)
 				== peer_state.total_channel_count();
 
-		// Find (and remove) the channel in the unaccepted table. If it's not there, something weird is
-		// happening and return an error. N.B. that we create channel with an outbound SCID of zero so
-		// that we can delay allocating the SCID until after we're sure that the checks below will
+		// Find (and remove) the channel in the unaccepted table. If it's not there, or if it
+		// doesn't match the counter the user responded with, something weird is happening and we
+		// return an error. N.B. that we create channel with an outbound SCID of zero so that we
+		// can delay allocating the SCID until after we're sure that the checks below will
 		// succeed.
-		let res = match peer_state.inbound_channel_request_by_id.remove(temporary_channel_id) {
-			Some(unaccepted_channel) => {
+		let res = match peer_state.inbound_channel_request_by_id.entry(*temporary_channel_id) {
+			hash_map::Entry::Occupied(entry)
+				if entry.get().counter == inbound_channel_request_counter =>
+			{
+				let unaccepted_channel = entry.remove();
 				let best_block_height = self.best_block.read().unwrap().height;
 				match unaccepted_channel.open_channel_msg {
 					OpenChannelMessage::V1(open_channel_msg) => InboundV1Channel::new(
@@ -12165,7 +12204,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					}),
 				}
 			},
-			None => {
+			// Either no request is pending under this `temporary_channel_id`, or the one that is
+			// belongs to a different event than the one the user responded to (e.g. because the
+			// peer withdrew its request and re-used the ID). In the latter case the pending
+			// request must be left alone - it has an event of its own the user has yet to see.
+			_ => {
 				let err_str = "No such channel awaiting to be accepted.".to_owned();
 				log_error!(logger, "{}", err_str);
 
@@ -12399,10 +12442,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		let mut pending_events = self.pending_events.lock().unwrap();
 		let is_announced = (common_fields.channel_flags & 1) == 1;
+		// Counters start at 1 so that an `OpenChannelRequest` event which was serialized without
+		// one (reading back as 0) can never match a live request.
+		let inbound_channel_request_counter = self.inbound_channel_request_counter.next() + 1;
 		pending_events.push_back((
 			events::Event::OpenChannelRequest {
 				temporary_channel_id: common_fields.temporary_channel_id,
 				counterparty_node_id: *counterparty_node_id,
+				inbound_channel_request_counter,
 				funding_satoshis: common_fields.funding_satoshis,
 				channel_negotiation_type: match msg {
 					OpenChannelMessageRef::V1(msg) => InboundChannelFunds::PushMsat(msg.push_msat),
@@ -12421,6 +12468,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					OpenChannelMessageRef::V1(msg) => OpenChannelMessage::V1(msg.clone()),
 					OpenChannelMessageRef::V2(msg) => OpenChannelMessage::V2(msg.clone()),
 				},
+				counter: inbound_channel_request_counter,
 				ticks_remaining: UNACCEPTED_INBOUND_CHANNEL_AGE_LIMIT_TICKS,
 			},
 		);
@@ -15555,6 +15603,10 @@ macro_rules! create_refund_builder { ($self: ident, $builder: ty) => {
 	/// invoice. If abandoned, or an invoice isn't received before expiration, the payment will fail
 	/// with an [`Event::PaymentFailed`].
 	///
+	/// The `payment_id` may be reused only to retry the same refund, for the same amount and
+	/// intended for the same recipient, after an [`Event::PaymentFailed`]; otherwise the wrong
+	/// invoice may be paid.
+	///
 	/// If `max_total_routing_fee_msat` is not specified, The default from
 	/// [`RouteParameters::from_payment_params_and_value`] is applied.
 	///
@@ -15719,6 +15771,9 @@ impl<
 	/// invoice. If abandoned, or an invoice isn't received in a reasonable amount of time, the
 	/// payment will fail with an [`Event::PaymentFailed`].
 	///
+	/// The `payment_id` may be reused only to retry the same offer for the same amount after an
+	/// [`Event::PaymentFailed`]; otherwise the wrong invoice may be paid.
+	///
 	/// # Privacy
 	///
 	/// For payer privacy, uses a derived payer id and uses [`MessageRouter::create_blinded_paths`]
@@ -15877,18 +15932,27 @@ impl<
 		let invoice_request = builder.build_and_sign()?;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
-		self.flow.enqueue_invoice_request(
-			invoice_request.clone(), payment_id,
-			self.get_peers_for_blinded_path()
-		)?;
-
 		let retryable_invoice_request = RetryableInvoiceRequest {
 			invoice_request: invoice_request.clone(),
 			nonce: Some(nonce),
-			needs_retry: true,
+			// Only retried once enqueued, so a request we fail to enqueue is never sent.
+			needs_retry: false,
 		};
 
-		create_pending_payment(retryable_invoice_request)
+		create_pending_payment(retryable_invoice_request)?;
+
+		match self.flow.enqueue_invoice_request(
+			invoice_request, payment_id, self.get_peers_for_blinded_path()
+		) {
+			Ok(()) => {
+				self.pending_outbound_payments.mark_invoice_request_for_retry(payment_id);
+				Ok(())
+			},
+			Err(e) => {
+				self.pending_outbound_payments.remove_awaiting_invoice(payment_id);
+				Err(e)
+			},
+		}
 	}
 
 	/// Creates a [`Bolt12Invoice`] for a [`Refund`] and enqueues it to be sent via an onion
@@ -18174,9 +18238,10 @@ impl<
 						log_trace!($logger, "{}", err_msg);
 						InvoiceError::from_string(err_msg.to_string())
 					},
-					Err(Bolt12PaymentError::InvalidAmount) => {
-						debug_assert!(false, "Got InvalidAmount paying internally-sourced invoice; this shouldn't happen");
-						log_error!($logger, "Got InvalidAmount paying internally-sourced invoice; this shouldn't happen");
+					Err(e @ Bolt12PaymentError::InvalidAmount)
+						| Err(e @ Bolt12PaymentError::UnsupportedChain) => {
+						debug_assert!(false, "Got {:?} paying internally-sourced invoice; this shouldn't happen", e);
+						log_error!($logger, "Got {:?} paying internally-sourced invoice; this shouldn't happen", e);
 						return None
 					},
 					Err(Bolt12PaymentError::UnexpectedInvoice)
@@ -19567,16 +19632,20 @@ impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
 
 		const MAX_ALLOC_SIZE: usize = 1024 * 64;
 
+		// `args.config` only determines which channel types we'd negotiate for new channels.
+		// Existing channels may have been opened with a different config (e.g. via a
+		// `create_channel` `override_config` or `set_current_config`), so accept any channel type
+		// this build understands when reading them, not just the ones we'd currently negotiate.
+		let mut supported_channel_types = provided_channel_type_features(&args.config);
+		supported_channel_types.set_anchors_zero_fee_htlc_tx_optional();
+		supported_channel_types.set_anchor_zero_fee_commitments_optional();
+
 		let channel_count: u64 = Readable::read(reader)?;
 		let mut channels = Vec::with_capacity(cmp::min(channel_count as usize, 128));
 		for _ in 0..channel_count {
 			let channel: FundedChannel<SP> = FundedChannel::read(
 				reader,
-				(
-					args.entropy_source,
-					args.signer_provider,
-					&provided_channel_type_features(&args.config),
-				),
+				(args.entropy_source, args.signer_provider, &supported_channel_types),
 			)?;
 			channels.push(channel);
 		}
@@ -20293,7 +20362,23 @@ impl<
 							},
 						);
 					}
+					let monitor_outbound_htlcs = monitor.get_all_current_outbound_htlcs();
 					for (source, hash, cp_id, chan_id) in shutdown_result.dropped_outbound_htlcs {
+						// HTLCs in the holding cell of the (stale) `ChannelManager` may have since
+						// been freed and sent to the counterparty. If the newer `ChannelMonitor` has
+						// such an HTLC in a counterparty commitment transaction, the counterparty
+						// may yet claim it, so we must leave it to the `ChannelMonitor` to resolve
+						// rather than failing it backwards.
+						if monitor_outbound_htlcs.contains_key(&source) {
+							let logger = WithChannelContext::from(
+								&args.logger,
+								&channel.context,
+								Some(hash),
+							);
+							log_info!(logger,
+								"Not failing HTLC which was in the holding cell of the (stale) ChannelManager as the ChannelMonitor will resolve it");
+							continue;
+						}
 						let reason = LocalHTLCFailureReason::ChannelClosed;
 						failed_htlcs.push((source, hash, cp_id, chan_id, reason, None));
 					}
@@ -20372,8 +20457,9 @@ impl<
 				}
 			} else if channel.is_awaiting_initial_mon_persist() {
 				// If we were persisted and shut down while the initial ChannelMonitor persistence
-				// was in-progress, we never broadcasted the funding transaction and can still
-				// safely discard the channel.
+				// was in-progress, we can still safely discard the channel: without a
+				// `ChannelMonitor` nothing in it is claimable. For a V1 outbound channel this
+				// additionally implies the funding transaction was never broadcast.
 				channel_closures.push_back((
 					events::Event::ChannelClosed {
 						channel_id: channel.context.channel_id(),
@@ -20488,7 +20574,7 @@ impl<
 			pending_events_read.append(&mut channel_closures);
 		}
 
-		let pending_outbounds = OutboundPayments::new(pending_outbound_payments);
+		let pending_outbounds = OutboundPayments::new(chain_hash, pending_outbound_payments);
 
 		for (peer_pubkey, peer_storage) in peer_storage_dir {
 			if let Some(peer_state) = per_peer_state.get_mut(&peer_pubkey) {
@@ -21494,6 +21580,7 @@ impl<
 
 			pending_events: Mutex::new(pending_events_read),
 			pending_events_processor: AtomicU32::new(0),
+			inbound_channel_request_counter: AtomicCounter::new(),
 			pending_htlc_forwards_processor: AtomicBool::new(false),
 			pending_background_events: Mutex::new(pending_background_events),
 			total_consistency_lock: RwLock::new(()),
@@ -22648,7 +22735,7 @@ mod tests {
 		// Test the API functions.
 		check_not_connected_to_peer_error(nodes[0].node.create_channel(unkown_public_key, 1_000_000, 500_000_000, 42, None, None), unkown_public_key);
 
-		check_unkown_peer_error(nodes[0].node.accept_inbound_channel(&channel_id, &unkown_public_key, 42, None), unkown_public_key);
+		check_unkown_peer_error(nodes[0].node.accept_inbound_channel(&channel_id, &unkown_public_key, 0, 42, None), unkown_public_key);
 
 		check_unkown_peer_error(nodes[0].node.close_channel(&channel_id, &unkown_public_key), unkown_public_key);
 
@@ -22678,7 +22765,7 @@ mod tests {
 		let error_message = "Channel force-closed";
 
 		// Test the API functions.
-		check_api_misuse_error(nodes[0].node.accept_inbound_channel(&channel_id, &counterparty_node_id, 42, None));
+		check_api_misuse_error(nodes[0].node.accept_inbound_channel(&channel_id, &counterparty_node_id, 0, 42, None));
 
 		check_channel_unavailable_error(nodes[0].node.close_channel(&channel_id, &counterparty_node_id), channel_id, counterparty_node_id);
 
@@ -22786,10 +22873,10 @@ mod tests {
 		nodes[1].node.handle_open_channel(last_random_pk, &open_channel_msg);
 		let events = nodes[1].node.get_and_clear_pending_events();
 		match events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			Event::OpenChannelRequest { temporary_channel_id, ref inbound_channel_request_counter, .. } => {
 				assert!(nodes[1]
 					.node
-					.accept_inbound_channel(&temporary_channel_id, &last_random_pk, 23, None,)
+					.accept_inbound_channel(&temporary_channel_id, &last_random_pk, *inbound_channel_request_counter, 23, None,)
 					.is_err())
 			},
 			_ => panic!("Unexpected event"),
@@ -23108,9 +23195,20 @@ mod tests {
 		let accepted = Cell::new(false);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
-				node.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 43, None)
-					.unwrap();
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
+				node.accept_inbound_channel(
+					&temporary_channel_id,
+					&counterparty_node_id,
+					inbound_channel_request_counter,
+					43,
+					None,
+				)
+				.unwrap();
 				accepted.set(true);
 				core::future::ready(Ok::<(), ReplayEvent>(()))
 			},
@@ -23143,9 +23241,20 @@ mod tests {
 		let accepted = Cell::new(false);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
-				node.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 45, None)
-					.unwrap();
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
+				node.accept_inbound_channel(
+					&temporary_channel_id,
+					&counterparty_node_id,
+					inbound_channel_request_counter,
+					45,
+					None,
+				)
+				.unwrap();
 				accepted.set(true);
 				Ok(())
 			},
@@ -23220,11 +23329,17 @@ mod tests {
 		let accepted = Cell::new(0);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
 				let user_channel_id = accepted.get() as u128 + 50;
 				node.accept_inbound_channel(
 					&temporary_channel_id,
 					&counterparty_node_id,
+					inbound_channel_request_counter,
 					user_channel_id,
 					None,
 				)
@@ -23499,9 +23614,9 @@ pub mod bench {
 		let events = node_b.get_and_clear_pending_events();
 		assert_eq!(events.len(), 1);
 		match &events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, ref inbound_channel_request_counter, .. } => {
 				node_b
-					.accept_inbound_channel(temporary_channel_id, counterparty_node_id, 42, None)
+					.accept_inbound_channel(temporary_channel_id, counterparty_node_id, *inbound_channel_request_counter, 42, None)
 					.unwrap();
 			},
 			_ => panic!("Unexpected event"),
