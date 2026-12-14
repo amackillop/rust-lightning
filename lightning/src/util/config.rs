@@ -629,7 +629,8 @@ pub struct ChannelConfig {
 	/// splice which we do not contribute any inputs or outputs to.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
-	/// funding transaction confirms, so RBFing splices will not be possible.
+	/// funding transaction confirms, so RBFing a splice whose resulting depth is zero will not be
+	/// possible. An RBF of a splice locks after at least one confirmation, whatever this setting.
 	///
 	/// Default value: `6`
 	pub inbound_splice_min_depth: u32,
@@ -637,7 +638,8 @@ pub struct ChannelConfig {
 	/// splice which we contribute inputs or outputs to.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
-	/// funding transaction confirms, so RBFing splices will not be possible.
+	/// funding transaction confirms, so RBFing a splice whose resulting depth is zero will not be
+	/// possible. An RBF of a splice locks after at least one confirmation, whatever this setting.
 	///
 	/// Default value: `6`
 	pub outbound_splice_min_depth: u32,

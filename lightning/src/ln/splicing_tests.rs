@@ -26,7 +26,7 @@ use crate::ln::channel::{
 use crate::ln::channel_state::{SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails};
 use crate::ln::channelmanager::{
 	provided_init_features, PaymentId, RAACommitmentOrder, SpliceContributionError,
-	BREAKDOWN_TIMEOUT,
+	TrustedChannelFeatures, BREAKDOWN_TIMEOUT,
 };
 use crate::ln::functional_test_utils::*;
 use crate::ln::funding::{
@@ -39,7 +39,7 @@ use crate::routing::router::{PaymentParameters, RouteParameters};
 use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::string::UntrustedString;
-use crate::util::config::UserConfig;
+use crate::util::config::{ChannelConfigUpdate, UserConfig};
 use crate::util::errors::APIError;
 use crate::util::ser::Writeable;
 use crate::util::test_channel_signer::SignerOp;
@@ -11427,124 +11427,360 @@ fn test_later_round_releases_input_it_added_back_from_locked_earlier_round() {
 	assert!(locked.node_b_discarded.is_empty());
 }
 
-#[test]
-fn test_splice_zeroconf_no_rbf_feerate() {
-	// Test that splice_channel returns a FundingTemplate with min_rbf_feerate = None for a
-	// zero-conf channel, even when a splice negotiation is in progress.
-	let chanmon_cfgs = create_chanmon_cfgs(2);
-	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+#[cfg(test)]
+fn zero_conf_config_with_splice_depths(inbound: u32, outbound: u32) -> UserConfig {
 	let mut config = test_default_channel_config();
 	config.channel_handshake_limits.trust_own_funding_0conf = true;
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	config.channel_config.inbound_splice_min_depth = inbound;
+	config.channel_config.outbound_splice_min_depth = outbound;
+	config
+}
+
+#[test]
+fn test_splice_rbf_on_zero_conf_channel() {
+	do_test_splice_rbf_on_zero_conf_channel(false);
+	do_test_splice_rbf_on_zero_conf_channel(true);
+}
+
+#[cfg(test)]
+fn do_test_splice_rbf_on_zero_conf_channel(rbf_by_acceptor: bool) {
+	// A splice that locks at one confirmation at both ends may be replaced by RBF from either side,
+	// even though the channel itself was opened at zero confirmations.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = zero_conf_config_with_splice_depths(1, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let initial_channel_value_sat = 100_000;
+	let (funding_tx, channel_id) = open_zero_conf_channel_with_value(
+		&nodes[0],
+		&nodes[1],
+		Some(config),
+		initial_channel_value_sat,
+		0,
+	);
+	mine_transaction(&nodes[0], &funding_tx);
+	mine_transaction(&nodes[1], &funding_tx);
+
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (first_splice_tx, new_funding_script) =
+		splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution.clone());
+
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+	let rbf_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 + 25);
+
+	let (rbf_initiator, counterparty) =
+		if rbf_by_acceptor { (&nodes[1], &nodes[0]) } else { (&nodes[0], &nodes[1]) };
+	let rbf_initiator_id = rbf_initiator.node.get_our_node_id();
+	let counterparty_id = counterparty.node.get_our_node_id();
+
+	let template = rbf_initiator.node.splice_channel(&channel_id, &counterparty_id).unwrap();
+	assert_eq!(template.min_rbf_feerate(), Some(rbf_feerate));
+	let rbf_contribution = if rbf_by_acceptor {
+		do_initiate_splice_in(rbf_initiator, counterparty, channel_id, added_value)
+	} else {
+		do_initiate_rbf_splice_in(rbf_initiator, counterparty, channel_id, rbf_feerate)
+	};
+
+	let tx_ack_rbf = complete_rbf_handshake(rbf_initiator, counterparty);
+	assert_eq!(tx_ack_rbf.funding_output_contribution.is_some(), rbf_by_acceptor);
+	complete_interactive_funding_negotiation_for_both(
+		rbf_initiator,
+		counterparty,
+		channel_id,
+		rbf_contribution,
+		rbf_by_acceptor.then_some(funding_contribution),
+		tx_ack_rbf.funding_output_contribution.unwrap_or(0),
+		new_funding_script,
+	);
+	let mut args = SignInteractiveFundingTxArgs::new(rbf_initiator, counterparty)
+		.replacing(first_splice_tx.compute_txid());
+	if rbf_by_acceptor {
+		args = args.with_acceptor_contribution();
+	}
+	let (rbf_tx, splice_locked) = sign_interactive_funding_tx(args);
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(rbf_initiator, &counterparty_id);
+	if rbf_by_acceptor {
+		expect_splice_pending_event(counterparty, &rbf_initiator_id);
+	}
+
+	mine_transaction(&nodes[0], &rbf_tx);
+	mine_transaction(&nodes[1], &rbf_tx);
+	let splice_locked =
+		get_event_msg!(rbf_initiator, MessageSendEvent::SendSpliceLocked, counterparty_id);
+	lock_splice(
+		rbf_initiator,
+		counterparty,
+		&splice_locked,
+		true,
+		&[first_splice_tx.compute_txid()],
+	);
+}
+
+#[test]
+fn test_splice_template_rbf_feerate_during_first_round_on_zero_conf_channel() {
+	// A first round has no depth yet, so a template built while it negotiates offers an RBF feerate
+	// on a channel opened at zero confirmations.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = zero_conf_config_with_splice_depths(1, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_id_0 = nodes[0].node.get_our_node_id();
 
-	let initial_channel_value_sat = 100_000;
 	let (funding_tx, channel_id) =
-		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], None, initial_channel_value_sat, 0);
+		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], Some(config), 100_000, 0);
 	mine_transaction(&nodes[0], &funding_tx);
 	mine_transaction(&nodes[1], &funding_tx);
 
 	let added_value = Amount::from_sat(50_000);
 	provide_utxo_reserves(&nodes, 1, added_value * 2);
+	do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	complete_splice_handshake(&nodes[0], &nodes[1]);
 
-	// Initiate a splice (node 0) and complete the handshake so a funding negotiation is in
-	// progress.
-	let _funding_contribution =
-		do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
-	let _new_funding_script = complete_splice_handshake(&nodes[0], &nodes[1]);
+	let template = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
+	assert_eq!(
+		template.min_rbf_feerate(),
+		Some(FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 + 25))
+	);
 
-	// The acceptor (node 1) calling splice_channel should return no RBF feerate since
-	// zero-conf channels cannot RBF.
-	let funding_template = nodes[1].node.splice_channel(&channel_id, &node_id_0).unwrap();
-	assert!(funding_template.min_rbf_feerate().is_none());
-
-	// Drain pending interactive tx messages from the splice handshake.
 	nodes[0].node.get_and_clear_pending_msg_events();
 }
 
 #[test]
-fn test_splice_rbf_zeroconf_rejected() {
-	// Test that tx_init_rbf is rejected when option_zeroconf is negotiated.
-	// The zero-conf check happens before the pending_splice check, so we don't need to complete
-	// a splice — just enter quiescence and send tx_init_rbf.
+fn test_splice_rbf_zero_conf_channel_type_rejected() {
+	// A peer may propose a channel type with option_zeroconf, which LDK accepts from a trusted peer
+	// but never proposes. BOLT 2 forbids RBF on such a channel, whatever the splice's depth.
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let mut config = test_default_channel_config();
-	config.channel_handshake_limits.trust_own_funding_0conf = true;
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let config = zero_conf_config_with_splice_depths(1, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
 
-	let initial_channel_value_sat = 100_000;
-	let (funding_tx, channel_id) =
-		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], None, initial_channel_value_sat, 0);
-	mine_transaction(&nodes[0], &funding_tx);
-	mine_transaction(&nodes[1], &funding_tx);
+	// Node 1 sees node 0 propose the option_zeroconf channel type; node 0 keeps its own type,
+	// which builds the same transactions.
+	nodes[0].node.create_channel(node_id_1, 100_000, 0, 42, None, Some(config)).unwrap();
+	let mut open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_id_1);
+	let proposed_type = open_channel.common_fields.channel_type.clone().unwrap();
+	let mut zero_conf_type = proposed_type.clone();
+	zero_conf_type.set_zero_conf_required();
+	open_channel.common_fields.channel_type = Some(zero_conf_type);
+	nodes[1].node.handle_open_channel(node_id_0, &open_channel);
+	match &nodes[1].node.get_and_clear_pending_events()[..] {
+		[Event::OpenChannelRequest {
+			temporary_channel_id, inbound_channel_request_counter, ..
+		}] => nodes[1]
+			.node
+			.accept_inbound_channel_from_trusted_peer(
+				temporary_channel_id,
+				&node_id_0,
+				*inbound_channel_request_counter,
+				0,
+				TrustedChannelFeatures::ZeroConf,
+				None,
+			)
+			.unwrap(),
+		events => panic!("Unexpected events {events:?}"),
+	};
+	let mut accept_channel =
+		get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_id_0);
+	accept_channel.common_fields.channel_type = Some(proposed_type);
+	nodes[0].node.handle_accept_channel(node_id_1, &accept_channel);
+	let (_, channel_id) = finish_zero_conf_channel_open(&nodes[0], &nodes[1], 100_000);
 
-	// Enter quiescence (node 0 initiates).
 	reenter_quiescence(&nodes[0], &nodes[1], &channel_id);
-
-	// Node 0 sends tx_init_rbf, but the channel has option_zeroconf, so it should be rejected.
 	let tx_init_rbf = msgs::TxInitRbf {
 		channel_id,
 		locktime: 0,
-		feerate_sat_per_1000_weight: 500,
+		feerate_sat_per_1000_weight: FEERATE_FLOOR_SATS_PER_KW + 25,
 		funding_output_contribution: Some(50_000),
 	};
-
-	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
-
-	let tx_abort = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
-	assert_eq!(
-		tx_abort_data(&tx_abort),
-		format!("Rejecting RBF attempt: Channel {} has option_zeroconf, cannot RBF", channel_id)
-	);
-}
-
-#[test]
-fn test_splice_rbf_zero_conf_splice_setting_rejected() {
-	// Test that tx_init_rbf is rejected when a splice minimum-depth setting of zero allows a
-	// splice to lock in before its funding transaction confirms, even if the channel itself is not
-	// zero-conf. The check happens before the pending_splice check, so we don't need to complete a
-	// splice — just enter quiescence and send tx_init_rbf.
-	let chanmon_cfgs = create_chanmon_cfgs(2);
-	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let mut config = test_default_channel_config();
-	config.channel_config.outbound_splice_min_depth = 0;
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
-	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-
-	let node_id_0 = nodes[0].node.get_our_node_id();
-
-	let initial_channel_value_sat = 100_000;
-	let (_, _, channel_id, _) =
-		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
-
-	// Enter quiescence (node 0 initiates).
-	reenter_quiescence(&nodes[0], &nodes[1], &channel_id);
-
-	// Node 0 sends tx_init_rbf, but the channel has a zero-conf splice setting, so it should be
-	// rejected.
-	let tx_init_rbf = msgs::TxInitRbf {
-		channel_id,
-		locktime: 0,
-		feerate_sat_per_1000_weight: 500,
-		funding_output_contribution: Some(50_000),
-	};
-
 	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
 
 	let tx_abort = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
 	assert_eq!(
 		tx_abort_data(&tx_abort),
 		format!(
-			"Rejecting RBF attempt: Channel {} has a zero-conf splice setting, cannot RBF",
+			"Rejecting RBF attempt: Channel {} has the option_zeroconf channel type, cannot RBF",
 			channel_id
 		)
 	);
+}
+
+#[test]
+fn test_splice_rbf_round_locks_after_a_confirmation() {
+	// Node 1 lowers its inbound depth to zero after node 0's splice-in was negotiated at depth 1.
+	// Node 0's RBF of it would then lock at once at node 1, while the first round can still
+	// confirm, so the RBF round locks after one confirmation instead.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = zero_conf_config_with_splice_depths(1, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (funding_tx, channel_id) =
+		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], Some(config), 100_000, 0);
+	mine_transaction(&nodes[0], &funding_tx);
+	mine_transaction(&nodes[1], &funding_tx);
+
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (first_splice_tx, new_funding_script) =
+		splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+
+	let update = ChannelConfigUpdate { inbound_splice_min_depth: Some(0), ..Default::default() };
+	nodes[1].node.update_partial_channel_config(&node_id_0, &[channel_id], &update).unwrap();
+
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+	let rbf_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 + 25);
+	let rbf_contribution = do_initiate_rbf_splice_in(&nodes[0], &nodes[1], channel_id, rbf_feerate);
+	complete_rbf_handshake(&nodes[0], &nodes[1]);
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		rbf_contribution,
+		new_funding_script,
+	);
+	let (rbf_tx, splice_locked) = sign_interactive_funding_tx(
+		SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1])
+			.replacing(first_splice_tx.compute_txid()),
+	);
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+	assert!(
+		nodes[1].node.get_and_clear_pending_msg_events().is_empty(),
+		"No splice_locked at signing"
+	);
+
+	mine_transaction(&nodes[0], &rbf_tx);
+	mine_transaction(&nodes[1], &rbf_tx);
+	let splice_locked = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceLocked, node_id_0);
+	lock_splice(&nodes[1], &nodes[0], &splice_locked, true, &[first_splice_tx.compute_txid()]);
+}
+
+#[test]
+fn test_splice_rbf_zero_depth_splice_rejected() {
+	// Node 1 locks node 0's splice-in at once, as its inbound depth is zero, so it refuses to
+	// replace it.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config_0 = zero_conf_config_with_splice_depths(1, 1);
+	let config_1 = zero_conf_config_with_splice_depths(0, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config_0.clone()), Some(config_1)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (funding_tx, channel_id) = open_zero_conf_channel_with_value(
+		&nodes[0],
+		&nodes[1],
+		Some(config_0),
+		initial_channel_value_sat,
+		0,
+	);
+	mine_transaction(&nodes[0], &funding_tx);
+	mine_transaction(&nodes[1], &funding_tx);
+
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+
+	// Hold node 1's splice_locked back from node 0.
+	get_event_msg!(nodes[1], MessageSendEvent::SendSpliceLocked, node_id_0);
+
+	reenter_quiescence(&nodes[0], &nodes[1], &channel_id);
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: 0,
+		feerate_sat_per_1000_weight: FEERATE_FLOOR_SATS_PER_KW + 25,
+		funding_output_contribution: Some(added_value.to_sat() as i64),
+	};
+	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
+
+	let tx_abort = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
+	assert_eq!(
+		tx_abort_data(&tx_abort),
+		format!(
+			"Rejecting RBF attempt: Channel {} has a pending splice that locks at zero confirmations, cannot RBF",
+			channel_id
+		)
+	);
+}
+
+#[test]
+fn test_splice_rbf_after_splice_locked_on_zero_conf_channel() {
+	// On a channel opened at zero confirmations, a splice that locks at one confirmation can no
+	// longer be replaced once splice_locked has been sent for it: the sender offers no RBF feerate,
+	// and the receiver refuses tx_init_rbf.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = zero_conf_config_with_splice_depths(1, 1);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (funding_tx, channel_id) = open_zero_conf_channel_with_value(
+		&nodes[0],
+		&nodes[1],
+		Some(config),
+		initial_channel_value_sat,
+		0,
+	);
+	mine_transaction(&nodes[0], &funding_tx);
+	mine_transaction(&nodes[1], &funding_tx);
+
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes, 2, added_value * 2);
+
+	let funding_contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, funding_contribution);
+
+	// Only node 0 sees the splice confirm, so only node 0 sends splice_locked.
+	mine_transaction(&nodes[0], &splice_tx);
+	let splice_locked = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceLocked, node_id_1);
+	nodes[1].node.handle_splice_locked(node_id_0, &splice_locked);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	let template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	assert!(template.min_rbf_feerate().is_none());
+
+	reenter_quiescence(&nodes[0], &nodes[1], &channel_id);
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: 0,
+		feerate_sat_per_1000_weight: FEERATE_FLOOR_SATS_PER_KW + 25,
+		funding_output_contribution: Some(added_value.to_sat() as i64),
+	};
+	nodes[1].node.handle_tx_init_rbf(node_id_0, &tx_init_rbf);
+
+	let tx_abort = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
+	assert_eq!(tx_abort_data(&tx_abort), "Rejecting RBF attempt: Already received splice_locked");
 }
 
 #[test]

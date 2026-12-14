@@ -1,0 +1,8 @@
+# API Updates
+
+ * Whether a splice can be RBFed is now decided per splice: it can be, unless one of its
+   negotiated candidates locks at zero confirmations at this end. A splice on a channel opened
+   at zero confirmations can now be RBFed, and setting `inbound_splice_min_depth` or
+   `outbound_splice_min_depth` to zero rules out RBF only for the splices that setting makes
+   lock at zero confirmations. An RBF round always requires at least one confirmation before it
+   locks. A channel whose type requires `option_zeroconf` still refuses RBF.
