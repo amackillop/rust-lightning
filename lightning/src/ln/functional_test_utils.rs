@@ -1707,12 +1707,6 @@ pub fn open_zero_conf_channel_with_value<'a, 'b, 'c, 'd>(
 	initiator: &'a Node<'b, 'c, 'd>, receiver: &'a Node<'b, 'c, 'd>,
 	initiator_config: Option<UserConfig>, channel_value_sat: u64, push_msat: u64,
 ) -> (bitcoin::Transaction, ChannelId) {
-	let initiator_channels = initiator.node.list_usable_channels().len();
-	let receiver_channels = receiver.node.list_usable_channels().len();
-
-	let receiver_node_id = receiver.node.get_our_node_id();
-	let initiator_node_id = initiator.node.get_our_node_id();
-
 	exchange_open_accept_zero_conf_chan(
 		initiator,
 		receiver,
@@ -1720,6 +1714,18 @@ pub fn open_zero_conf_channel_with_value<'a, 'b, 'c, 'd>(
 		channel_value_sat,
 		push_msat,
 	);
+	finish_zero_conf_channel_open(initiator, receiver, channel_value_sat)
+}
+
+/// Funds a zero-conf channel whose `open_channel` and `accept_channel` were already exchanged.
+pub fn finish_zero_conf_channel_open<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, receiver: &'a Node<'b, 'c, 'd>, channel_value_sat: u64,
+) -> (bitcoin::Transaction, ChannelId) {
+	let initiator_channels = initiator.node.list_usable_channels().len();
+	let receiver_channels = receiver.node.list_usable_channels().len();
+
+	let receiver_node_id = receiver.node.get_our_node_id();
+	let initiator_node_id = initiator.node.get_our_node_id();
 
 	let (temporary_channel_id, tx, _) =
 		create_funding_transaction(&initiator, &receiver_node_id, channel_value_sat, 42);

@@ -6,5 +6,6 @@
    The maximum of the settings for each side which contributes inputs or outputs to the splice
    applies: splices we contribute to require at least `outbound_splice_min_depth`
    confirmations, while splices the counterparty contributes to require at least
-   `inbound_splice_min_depth`. Both default to `6`. Note that setting either to zero means
-   splices cannot be RBFed.
+   `inbound_splice_min_depth`. Both default to `6`. A splice whose resulting depth is zero
+   cannot be RBFed, whatever the channel's own minimum depth, and an RBF of a splice requires
+   at least one confirmation.

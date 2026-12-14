@@ -10119,8 +10119,17 @@ where
 					.unwrap_or(false);
 
 				if let Some(signing_session) = signing_session {
-					funding.minimum_depth_override =
-						Some(self.context.splice_minimum_depth(signing_session));
+					let min_depth = self.context.splice_minimum_depth(signing_session);
+					// An RBF round must not lock before it confirms: the candidate it replaces may
+					// still confirm instead.
+					let min_depth = if pending_splice.negotiated_candidates.is_empty() {
+						min_depth
+					} else {
+						min_depth.max(1)
+					};
+					funding.minimum_depth_override = Some(min_depth);
+				} else {
+					debug_assert!(false, "A negotiated splice round has a signing session");
 				}
 
 				let contribution = pending_splice.negotiation_contribution.take();
@@ -13635,7 +13644,7 @@ where
 		})?;
 
 		let (min_rbf_feerate, prior_contribution) = if self.is_rbf_compatible().is_err() {
-			// Channel can never RBF (e.g., zero-conf).
+			// The pending splice may never be replaced.
 			(None, None)
 		} else if self.pending_splice.as_ref().is_some_and(|pending_splice| {
 			pending_splice.has_confirmed_candidate()
@@ -13689,21 +13698,24 @@ where
 		))
 	}
 
-	/// Returns whether this channel can ever RBF, independent of splice state.
+	/// Refuses RBF on an `option_zeroconf` channel, or of a splice that can lock before confirming.
 	fn is_rbf_compatible(&self) -> Result<(), String> {
-		// Only the channel's own minimum depth decides this, not any override applied to the
-		// current funding scope, which may reflect the depth a completed splice required.
-		if self.context.minimum_depth == Some(0) {
+		// BOLT 2: "MUST NOT send `tx_init_rbf` if `option_zeroconf` has been negotiated".
+		if self.funding.get_channel_type().requires_zero_conf() {
 			return Err(format!(
-				"Channel {} has option_zeroconf, cannot RBF",
+				"Channel {} has the option_zeroconf channel type, cannot RBF",
 				self.context.channel_id(),
 			));
 		}
-		if self.context.config.options.inbound_splice_min_depth == 0
-			|| self.context.config.options.outbound_splice_min_depth == 0
-		{
+		let zero_depth_candidate = self.pending_splice.as_ref().is_some_and(|pending_splice| {
+			pending_splice
+				.negotiated_candidates
+				.iter()
+				.any(|candidate| self.context.minimum_depth(&candidate.funding).unwrap_or(0) == 0)
+		});
+		if zero_depth_candidate {
 			return Err(format!(
-				"Channel {} has a zero-conf splice setting, cannot RBF",
+				"Channel {} has a pending splice that locks at zero confirmations, cannot RBF",
 				self.context.channel_id(),
 			));
 		}
@@ -13718,8 +13730,6 @@ where
 			Some(pending_splice) => pending_splice,
 			None => return false,
 		};
-		// A zero-conf channel can never RBF, and a candidate that has confirmed, or for which
-		// `splice_locked` was exchanged in either direction, can no longer be replaced.
 		if self.is_rbf_compatible().is_err() {
 			return false;
 		}
