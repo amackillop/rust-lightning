@@ -6948,6 +6948,130 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 }
 
 #[test]
+fn test_splice_released_after_monitor_update_broadcasts_with_unconfirmed_funding() {
+	do_test_splice_released_after_monitor_update_broadcasts_with_unconfirmed_funding(false);
+	do_test_splice_released_after_monitor_update_broadcasts_with_unconfirmed_funding(true);
+}
+
+#[cfg(test)]
+fn do_test_splice_released_after_monitor_update_broadcasts_with_unconfirmed_funding(
+	after_zero_conf_splice: bool,
+) {
+	// Test that a splice whose `tx_signatures` are released by a completed monitor update is
+	// broadcast when the channel's funding is still unconfirmed: the funding of a zero-conf
+	// channel, or a zero-conf splice locked before it confirmed.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_limits.trust_own_funding_0conf = true;
+	config.channel_config.inbound_splice_min_depth = 0;
+	config.channel_config.outbound_splice_min_depth = 0;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (funding_tx, channel_id) =
+		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], None, 1_000_000, 500_000_000);
+	nodes[0].tx_broadcaster.txn_broadcast();
+
+	let unconfirmed_funding_txid = if after_zero_conf_splice {
+		mine_transaction(&nodes[0], &funding_tx);
+		mine_transaction(&nodes[1], &funding_tx);
+
+		let added_value = Amount::from_sat(50_000);
+		provide_utxo_reserves(&nodes, 1, added_value * 2);
+		let contribution = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+		let new_funding_script = complete_splice_handshake(&nodes[0], &nodes[1]);
+		complete_interactive_funding_negotiation(
+			&nodes[0],
+			&nodes[1],
+			channel_id,
+			contribution,
+			new_funding_script,
+		);
+		let (splice_tx, splice_locked) = sign_interactive_funding_tx(
+			SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]).zero_conf(),
+		);
+		let (splice_locked_for_node_1, _) =
+			splice_locked.expect("a zero-conf splice sends splice_locked at signing");
+		expect_splice_pending_event(&nodes[0], &node_id_1);
+		lock_splice(&nodes[0], &nodes[1], &splice_locked_for_node_1, true, &[]);
+		assert_eq!(
+			get_monitor!(nodes[0], channel_id).get_funding_txo().txid,
+			splice_tx.compute_txid()
+		);
+		nodes[0].tx_broadcaster.txn_broadcast();
+		splice_tx.compute_txid()
+	} else {
+		funding_tx.compute_txid()
+	};
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let initiator_contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+
+	let splice_txid = match get_event!(nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			let txid = unsigned_transaction.compute_txid();
+			let signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+			nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, signed_tx).unwrap();
+			txid
+		},
+		_ => panic!("Expected FundingTransactionReadyForSigning event"),
+	};
+
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+
+	// Leave the monitor update for node 0's processing of the initial `commitment_signed` pending.
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	let counterparty_commit_sig = match &msg_events[0] {
+		MessageSendEvent::UpdateHTLCs { updates, .. } => updates.commitment_signed[0].clone(),
+		_ => panic!("Expected UpdateHTLCs message"),
+	};
+	let counterparty_tx_signatures = match &msg_events[1] {
+		MessageSendEvent::SendTxSignatures { msg, .. } => msg.clone(),
+		_ => panic!("Expected SendTxSignatures message"),
+	};
+
+	nodes[0].node.handle_commitment_signed(node_id_1, &counterparty_commit_sig);
+	check_added_monitors(&nodes[0], 1);
+	nodes[0].node.handle_tx_signatures(node_id_1, &counterparty_tx_signatures);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+
+	nodes[0].chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::SendTxSignatures { .. }));
+	assert!(matches!(msg_events[1], MessageSendEvent::SendSpliceLocked { .. }));
+
+	let broadcast: Vec<_> = nodes[0]
+		.tx_broadcaster
+		.txn_broadcast_with_types()
+		.into_iter()
+		.map(|(tx, tx_type)| (tx.compute_txid(), tx_type))
+		.collect();
+	assert_eq!(broadcast.len(), 2, "{broadcast:?}");
+	assert_eq!(broadcast[0].0, unconfirmed_funding_txid);
+	assert!(matches!(broadcast[0].1, TransactionType::Funding { .. }));
+	assert_eq!(broadcast[1].0, splice_txid);
+	assert!(matches!(broadcast[1].1, TransactionType::InteractiveFunding { .. }));
+}
+
+#[test]
 fn test_splice_early_peer_tx_signatures_during_pending_monitor_update() {
 	// Test that a peer sending its `tx_signatures` before receiving ours does not trip a debug
 	// assertion while the monitor update for our initial post-splice commitment is still in
