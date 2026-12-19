@@ -4487,6 +4487,61 @@ impl<
 			.collect()
 	}
 
+	/// Returns whether `ChannelManager` currently tracks any pending inbound HTLC, claimable
+	/// payment, in-flight claim, or queued [`events::Event::PaymentClaimable`] or
+	/// [`events::Event::PaymentClaimed`] event for `payment_hash`.
+	///
+	/// Checks stages in forward pipeline order and holds `claimable_payments` across reading
+	/// `pending_events`, so a claim advancing between stages is not missed.
+	pub fn has_pending_inbound_payment(&self, payment_hash: &PaymentHash) -> bool {
+		{
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			for peer_state_mutex in per_peer_state.values() {
+				let peer_state = peer_state_mutex.lock().unwrap();
+				if peer_state
+					.channel_by_id
+					.values()
+					.filter_map(Channel::as_funded)
+					.any(|chan| chan.context.has_pending_inbound_htlc(payment_hash))
+				{
+					return true;
+				}
+			}
+		}
+
+		if self
+			.decode_update_add_htlcs
+			.lock()
+			.unwrap()
+			.values()
+			.flatten()
+			.any(|htlc| htlc.payment_hash == *payment_hash)
+		{
+			return true;
+		}
+
+		if self.forward_htlcs.lock().unwrap().values().flatten().any(|forward| match forward {
+			HTLCForwardInfo::AddHTLC(info) => info.forward_info.payment_hash == *payment_hash,
+			HTLCForwardInfo::FailHTLC { .. } | HTLCForwardInfo::FailMalformedHTLC { .. } => false,
+		}) {
+			return true;
+		}
+
+		let claimable_payments = self.claimable_payments.lock().unwrap();
+		if claimable_payments.claimable_payments.contains_key(payment_hash)
+			|| claimable_payments.pending_claiming_payments.contains_key(payment_hash)
+		{
+			return true;
+		}
+
+		let pending_events = self.pending_events.lock().unwrap();
+		pending_events.iter().any(|(event, _)| match event {
+			events::Event::PaymentClaimable { payment_hash: h, .. }
+			| events::Event::PaymentClaimed { payment_hash: h, .. } => h == payment_hash,
+			_ => false,
+		})
+	}
+
 	fn close_channel_internal(
 		&self, chan_id: &ChannelId, counterparty_node_id: &PublicKey,
 		target_feerate_sats_per_1000_weight: Option<u32>,
@@ -11217,21 +11272,25 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						});
 					}
 
-					let payment = {
+					{
+						// Keep `claimable_payments` held across `queue_payment_claimed_event` so
+						// `has_pending_inbound_payment` never observes a gap between removal and enqueue.
 						let mut claimable_payments = self.claimable_payments.lock().unwrap();
-						match claimable_payments.pending_claiming_payments.entry(payment_hash) {
-							// The payment being claimed may be a different one which used the
-							// same payment hash, which must wait for its own claim to complete.
-							hash_map::Entry::Occupied(entry)
-								if payment_id.is_none() || entry.get().payment_id == payment_id =>
-							{
-								Some(entry.remove())
-							},
-							_ => None,
+						let payment =
+							match claimable_payments.pending_claiming_payments.entry(payment_hash) {
+								// The payment being claimed may be a different one which used the
+								// same payment hash, which must wait for its own claim to complete.
+								hash_map::Entry::Occupied(entry)
+									if payment_id.is_none()
+										|| entry.get().payment_id == payment_id =>
+								{
+									Some(entry.remove())
+								},
+								_ => None,
+							};
+						if let Some(payment) = payment {
+							self.queue_payment_claimed_event(&logger, payment_hash, payment);
 						}
-					};
-					if let Some(payment) = payment {
-						self.queue_payment_claimed_event(&logger, payment_hash, payment);
 					}
 				},
 				MonitorUpdateCompletionAction::EmitEventOptionAndFreeOtherChannel {
@@ -23491,6 +23550,74 @@ mod tests {
 		assert!(matches!(processing.as_mut().poll(&mut context), Poll::Ready(())));
 		check_added_monitors(&nodes[0], 1);
 		assert_eq!(nodes[0].node.pending_events_processor.load(Ordering::Acquire), 0);
+	}
+
+	#[cfg(feature = "std")]
+	#[test]
+	fn test_monitor_completion_holds_claimable_lock_across_enqueue() {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		create_announced_chan_between_nodes(&nodes, 0, 1);
+		let (preimage, hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], 100_000);
+
+		chanmon_cfgs[1]
+			.persister
+			.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::InProgress);
+		nodes[1].node.claim_funds(preimage);
+		check_added_monitors(&nodes[1], 1);
+		assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+
+		chanmon_cfgs[1]
+			.persister
+			.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::Completed);
+
+		let cm = &nodes[1].node;
+		let pending_events_guard = cm.pending_events.lock().unwrap();
+		let mut observed_claimable_lock_held = false;
+		std::thread::scope(|s| {
+			let completer = s.spawn(move || {
+				cm.handle_monitor_update_completion_actions([
+					super::MonitorUpdateCompletionAction::PaymentClaimed {
+						payment_hash: hash,
+						payment_id: None,
+						pending_mpp_claim: None,
+					},
+				]);
+			});
+
+			let prober = s.spawn(move || {
+				let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+				while std::time::Instant::now() < deadline {
+					match cm.claimable_payments.try_lock() {
+						Ok(guard) => {
+							assert!(
+								guard.pending_claiming_payments.contains_key(&hash),
+								"pending_claiming_payments was removed before pending_events was acquired"
+							);
+							drop(guard);
+							std::thread::yield_now();
+						},
+						Err(_) => {
+							std::thread::sleep(std::time::Duration::from_millis(10));
+							assert!(cm.claimable_payments.try_lock().is_err());
+							return true;
+						},
+					}
+				}
+				false
+			});
+
+			observed_claimable_lock_held = prober.join().unwrap();
+			drop(pending_events_guard);
+			completer.join().unwrap();
+		});
+
+		assert!(observed_claimable_lock_held);
+		assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+		expect_payment_claimed!(nodes[1], hash, 100_000);
 	}
 }
 

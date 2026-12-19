@@ -6706,6 +6706,35 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		inbound_details
 	}
 
+	/// Returns whether this channel holds an inbound HTLC for `payment_hash` that is not already
+	/// failing backwards.
+	pub(super) fn has_pending_inbound_htlc(&self, payment_hash: &PaymentHash) -> bool {
+		self.pending_inbound_htlcs.iter().any(|htlc| {
+			if htlc.payment_hash != *payment_hash {
+				return false;
+			}
+			let failing_in_holding_cell =
+				self.holding_cell_htlc_updates.iter().any(|update| match update {
+					HTLCUpdateAwaitingACK::FailHTLC { htlc_id, .. }
+					| HTLCUpdateAwaitingACK::FailMalformedHTLC { htlc_id, .. } => {
+						*htlc_id == htlc.htlc_id
+					},
+					HTLCUpdateAwaitingACK::ClaimHTLC { .. }
+					| HTLCUpdateAwaitingACK::AddHTLC { .. } => false,
+				});
+			if failing_in_holding_cell {
+				return false;
+			}
+			!matches!(
+				htlc.state,
+				InboundHTLCState::LocalRemoved(
+					InboundHTLCRemovalReason::FailRelay(_)
+						| InboundHTLCRemovalReason::FailMalformed { .. }
+				)
+			)
+		})
+	}
+
 	/// Returns information on all pending outbound HTLCs, `queued_forwards` included.
 	#[rustfmt::skip]
 	pub fn get_pending_outbound_htlc_details(
