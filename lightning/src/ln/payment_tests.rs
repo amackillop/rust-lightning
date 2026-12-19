@@ -6254,3 +6254,202 @@ fn bolt11_multi_node_mpp_with_retry() {
 		panic!("{payment_sent_b:?}");
 	}
 }
+
+#[test]
+fn test_has_pending_inbound_payment_across_stages() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_0_id = nodes[0].node.get_our_node_id();
+	let node_1_id = nodes[1].node.get_our_node_id();
+	let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	let unrelated_hash = PaymentHash([0xaa; 32]);
+	let (route, hash, preimage, secret) = get_route_and_payment_hash!(&nodes[0], &nodes[1], 100_000);
+	assert!(!nodes[1].node.has_pending_inbound_payment(&hash));
+	assert!(!nodes[1].node.has_pending_inbound_payment(&unrelated_hash));
+
+	let onion = RecipientOnionFields::secret_only(secret, 100_000);
+	nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId(hash.0)).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let payment_event = SendEvent::from_node(&nodes[0]);
+
+	nodes[1].node.handle_update_add_htlc(node_0_id, &payment_event.msgs[0]);
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+	assert!(!nodes[1].node.has_pending_inbound_payment(&unrelated_hash));
+
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &payment_event.commitment_msg, false, false);
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	expect_payment_claimable!(nodes[1], hash, secret, 100_000);
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	chanmon_cfgs[1]
+		.persister
+		.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::InProgress);
+	nodes[1].node.claim_funds(preimage, Default::default());
+	check_added_monitors(&nodes[1], 1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	chanmon_cfgs[1]
+		.persister
+		.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::Completed);
+	nodes[1].chain_monitor.complete_sole_pending_chan_update(&chan_id);
+	crate::events::EventsProvider::process_pending_events(nodes[1].node, &|_| {
+		Err(crate::events::ReplayEvent())
+	});
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	let updates = get_htlc_update_msgs(&nodes[1], &node_0_id);
+	nodes[0].node.handle_update_fulfill_htlc(node_1_id, updates.update_fulfill_htlcs[0].clone());
+	nodes[0].node.handle_commitment_signed_batch_test(node_1_id, &updates.commitment_signed);
+	check_added_monitors(&nodes[0], 1);
+	let (raa, cs) = get_revoke_commit_msgs(&nodes[0], &node_1_id);
+	nodes[1].node.handle_revoke_and_ack(node_0_id, &raa);
+	check_added_monitors(&nodes[1], 0);
+	assert!(nodes[1].node.list_channels()[0].pending_inbound_htlcs.is_empty());
+	assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+	expect_payment_claimed!(nodes[1], hash, 100_000);
+	check_added_monitors(&nodes[1], 1);
+	assert!(!nodes[1].node.has_pending_inbound_payment(&hash));
+	nodes[1].node.handle_commitment_signed_batch_test(node_0_id, &cs);
+	check_added_monitors(&nodes[1], 1);
+	let raa_1 = get_event_msg!(nodes[1], MessageSendEvent::SendRevokeAndACK, node_0_id);
+	nodes[0].node.handle_revoke_and_ack(node_1_id, &raa_1);
+	check_added_monitors(&nodes[0], 0);
+	expect_payment_sent(&nodes[0], preimage, None, true, false);
+	check_added_monitors(&nodes[0], 1);
+
+	let (route_2, fail_hash, _, secret_2) =
+		get_route_and_payment_hash!(&nodes[0], &nodes[1], 100_000);
+	nodes[0]
+		.node
+		.send_payment_with_route(
+			route_2,
+			fail_hash,
+			RecipientOnionFields::secret_only(secret_2, 100_000),
+			PaymentId(fail_hash.0),
+		)
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let fail_event = SendEvent::from_node(&nodes[0]);
+	nodes[1].node.handle_update_add_htlc(node_0_id, &fail_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &fail_event.commitment_msg, false, false);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	nodes[1].node.fail_htlc_backwards(&fail_hash);
+	nodes[1].node.process_pending_htlc_forwards();
+	assert!(!nodes[1].node.list_channels()[0].pending_inbound_htlcs.is_empty());
+	assert!(nodes[1].node.has_pending_inbound_payment(&fail_hash));
+	let fail_events = nodes[1].node.get_and_clear_pending_events();
+	assert!(fail_events
+		.iter()
+		.any(|ev| matches!(ev, Event::PaymentClaimable { payment_hash, .. } if *payment_hash == fail_hash)));
+	assert!(!nodes[1].node.has_pending_inbound_payment(&fail_hash));
+	pass_failed_payment_back(
+		&nodes[0],
+		&[&[&nodes[1]]],
+		false,
+		fail_hash,
+		PaymentFailureReason::RecipientRejected,
+	);
+
+	let (close_preimage, close_hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], 100_000);
+	nodes[1].node.claim_funds(close_preimage, Default::default());
+	check_added_monitors(&nodes[1], 1);
+	nodes[1]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &node_0_id, "test close".to_string())
+		.unwrap();
+	check_added_monitors(&nodes[1], 1);
+	assert!(nodes[1].node.list_channels().is_empty());
+	assert!(nodes[1].node.has_pending_inbound_payment(&close_hash));
+	let close_events = nodes[1].node.get_and_clear_pending_events();
+	assert!(close_events.iter().any(|ev| matches!(ev, Event::PaymentClaimed { payment_hash, .. } if *payment_hash == close_hash)));
+	assert!(!nodes[1].node.has_pending_inbound_payment(&close_hash));
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+}
+
+#[test]
+fn test_has_pending_inbound_payment_post_channel_stages() {
+	enum Stage {
+		DecodeUpdateAdd,
+		ForwardHtlcs,
+		ClaimablePayments,
+		PendingClaimingPayments,
+	}
+
+	for stage in [
+		Stage::DecodeUpdateAdd,
+		Stage::ForwardHtlcs,
+		Stage::ClaimablePayments,
+		Stage::PendingClaimingPayments,
+	] {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let node_0_id = nodes[0].node.get_our_node_id();
+		let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+		let (route, hash, preimage, secret) =
+			get_route_and_payment_hash!(&nodes[0], &nodes[1], 100_000);
+		nodes[0]
+			.node
+			.send_payment_with_route(
+				route,
+				hash,
+				RecipientOnionFields::secret_only(secret, 100_000),
+				PaymentId(hash.0),
+			)
+			.unwrap();
+		check_added_monitors(&nodes[0], 1);
+		let payment_event = SendEvent::from_node(&nodes[0]);
+		nodes[1].node.handle_update_add_htlc(node_0_id, &payment_event.msgs[0]);
+		do_commitment_signed_dance(&nodes[1], &nodes[0], &payment_event.commitment_msg, false, false);
+
+		match stage {
+			Stage::DecodeUpdateAdd => {},
+			Stage::ForwardHtlcs => {
+				assert!(nodes[1].node.test_process_pending_update_add_htlcs());
+			},
+			Stage::ClaimablePayments => {
+				expect_and_process_pending_htlcs(&nodes[1], false);
+				expect_payment_claimable!(nodes[1], hash, secret, 100_000);
+			},
+			Stage::PendingClaimingPayments => {
+				expect_and_process_pending_htlcs(&nodes[1], false);
+				expect_payment_claimable!(nodes[1], hash, secret, 100_000);
+				chanmon_cfgs[1]
+					.persister
+					.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::InProgress);
+				nodes[1].node.claim_funds(preimage, Default::default());
+				check_added_monitors(&nodes[1], 1);
+				assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+			},
+		}
+
+		nodes[1]
+			.node
+			.force_close_broadcasting_latest_txn(&chan_id, &node_0_id, "test close".to_string())
+			.unwrap();
+		check_added_monitors(&nodes[1], 1);
+		assert!(nodes[1].node.list_channels().is_empty());
+		assert!(nodes[1].node.has_pending_inbound_payment(&hash));
+
+		if matches!(stage, Stage::PendingClaimingPayments) {
+			chanmon_cfgs[1]
+				.persister
+				.set_update_ret(crate::chain::ChannelMonitorUpdateStatus::Completed);
+		}
+		let _ = nodes[1].node.get_and_clear_pending_events();
+		let _ = nodes[1].node.get_and_clear_pending_msg_events();
+	}
+}
