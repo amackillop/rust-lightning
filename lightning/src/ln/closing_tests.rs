@@ -10,6 +10,7 @@
 //! Tests of our closing_signed handling, including when the counterparty
 //! deviates from the output set we proposed.
 
+use crate::chain::chaininterface::TransactionType;
 use crate::events::ClosureReason;
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
@@ -88,4 +89,71 @@ fn closing_signed_same_fee_alternate_output_set() {
 		&[node_1_id],
 		100_000,
 	);
+}
+
+#[test]
+fn non_anchor_force_close_and_claim_broadcast_types() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut cfg = test_default_channel_config();
+	cfg.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = false;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(cfg.clone()), Some(cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_0_id = nodes[0].node.get_our_node_id();
+	let node_1_id = nodes[1].node.get_our_node_id();
+	let (_, _, chan_id, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let (preimage, hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], 10_000_000);
+
+	nodes[0]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &node_1_id, "".to_string())
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let closed = nodes[0].tx_broadcaster.txn_broadcast_with_types();
+	assert_eq!(closed.len(), 1);
+	check_spends!(closed[0].0, funding_tx);
+	assert_eq!(
+		closed[0].1,
+		TransactionType::UnilateralClose { counterparty_node_id: node_1_id, channel_id: chan_id },
+	);
+	let commitment_tx = closed[0].0.clone();
+
+	nodes[0].chain_monitor.chain_monitor.rebroadcast_pending_claims();
+	let rebroadcast = nodes[0].tx_broadcaster.txn_broadcast_with_types();
+	assert_eq!(rebroadcast.len(), 1);
+	assert_eq!(rebroadcast[0].0.compute_txid(), commitment_tx.compute_txid());
+	assert_eq!(
+		rebroadcast[0].1,
+		TransactionType::UnilateralClose { counterparty_node_id: node_1_id, channel_id: chan_id },
+	);
+
+	mine_transaction(&nodes[1], &commitment_tx);
+	nodes[1].node.claim_funds(preimage);
+	check_added_monitors(&nodes[1], 1);
+	let claims = nodes[1].tx_broadcaster.txn_broadcast_with_types();
+	assert_eq!(claims.len(), 1);
+	check_spends!(claims[0].0, commitment_tx);
+	assert_eq!(
+		claims[0].1,
+		TransactionType::Claim { counterparty_node_id: node_0_id, channel_id: chan_id },
+	);
+	let claim_txid = claims[0].0.compute_txid();
+
+	nodes[1].chain_monitor.chain_monitor.rebroadcast_pending_claims();
+	let claim_rebroadcast = nodes[1].tx_broadcaster.txn_broadcast_with_types();
+	assert_eq!(claim_rebroadcast.len(), 1);
+	assert_eq!(claim_rebroadcast[0].0.compute_txid(), claim_txid);
+	assert_eq!(
+		claim_rebroadcast[0].1,
+		TransactionType::Claim { counterparty_node_id: node_0_id, channel_id: chan_id },
+	);
+
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	check_closed_event(&nodes[1], 1, ClosureReason::CommitmentTxConfirmed, &[node_0_id], 100_000);
+	check_added_monitors(&nodes[1], 1);
+	expect_payment_claimed!(nodes[1], hash, 10_000_000);
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
 }
