@@ -6665,7 +6665,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				HTLCUpdateAwaitingACK::ClaimHTLC { htlc_id, .. } => {
 					holding_cell_states.insert(
 						htlc_id,
-						InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFulfill,
+						InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill,
 					);
 				},
 				HTLCUpdateAwaitingACK::FailHTLC { htlc_id, .. } => {

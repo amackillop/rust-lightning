@@ -52,6 +52,9 @@ pub enum InboundHTLCStateDetails {
 	/// HTLC correspondingly, or until we claim it as a payment. If it is part of a multipart
 	/// payment, it will only be claimed together with other required parts.
 	Committed,
+	/// We have received the preimage for this HTLC and queued it for fulfillment in the holding
+	/// cell, awaiting our commitment_signed to remove it from the remote commitment transaction.
+	AwaitingCommitmentToRemoveFulfill,
 	/// We have received the preimage for this HTLC and it is being removed by fulfilling it with
 	/// update_fulfill_htlc. This HTLC is still on both commitment transactions, but we are awaiting
 	/// the appropriate revoke_and_ack's from the remote before this HTLC is removed from the remote
@@ -69,6 +72,7 @@ impl_writeable_tlv_based_enum_upgradable!(InboundHTLCStateDetails,
 	(2, Committed) => {},
 	(4, AwaitingRemoteRevokeToRemoveFulfill) => {},
 	(6, AwaitingRemoteRevokeToRemoveFail) => {},
+	(253, AwaitingCommitmentToRemoveFulfill) => {},
 );
 
 /// Exposes details around pending inbound HTLCs.
@@ -1040,14 +1044,24 @@ mod tests {
 			config: Some(ChannelConfig::default()),
 			feerate_sat_per_1000_weight: Some(212),
 			channel_shutdown_state: Some(ChannelShutdownState::NotShuttingDown),
-			pending_inbound_htlcs: vec![InboundHTLCDetails {
-				htlc_id: 12,
-				amount_msat: 333,
-				cltv_expiry: 127,
-				payment_hash: PaymentHash([3; 32]),
-				state: Some(InboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
-				is_dust: true,
-			}],
+			pending_inbound_htlcs: vec![
+				InboundHTLCDetails {
+					htlc_id: 12,
+					amount_msat: 333,
+					cltv_expiry: 127,
+					payment_hash: PaymentHash([3; 32]),
+					state: Some(InboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
+					is_dust: true,
+				},
+				InboundHTLCDetails {
+					htlc_id: 13,
+					amount_msat: 444,
+					cltv_expiry: 128,
+					payment_hash: PaymentHash([7; 32]),
+					state: Some(InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill),
+					is_dust: false,
+				},
+			],
 			pending_outbound_htlcs: vec![
 				OutboundHTLCDetails {
 					htlc_id: Some(81),

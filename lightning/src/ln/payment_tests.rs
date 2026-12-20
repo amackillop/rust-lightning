@@ -24,7 +24,7 @@ use crate::ln::channel::{
 	get_holder_selected_channel_reserve_satoshis, ANCHOR_OUTPUT_VALUE_SATOSHI,
 	EXPIRE_PREV_CONFIG_TICKS,
 };
-use crate::ln::channel_state::{ChannelDetails, OutboundHTLCStateDetails};
+use crate::ln::channel_state::{ChannelDetails, InboundHTLCStateDetails, OutboundHTLCStateDetails};
 use crate::ln::channelmanager::{
 	Bolt11InvoiceParameters, HTLCForwardInfo, InterceptId, InterceptedHTLCFailureReason,
 	OptionalBolt11PaymentParams, PaymentId, PendingAddHTLCInfo, PendingHTLCRouting,
@@ -6841,4 +6841,74 @@ fn test_has_pending_inbound_payment_post_channel_stages() {
 		let _ = nodes[1].node.get_and_clear_pending_events();
 		let _ = nodes[1].node.get_and_clear_pending_msg_events();
 	}
+}
+
+#[test]
+fn test_inbound_htlc_awaiting_commitment_to_remove_fulfill() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_0_id = nodes[0].node.get_our_node_id();
+	let node_1_id = nodes[1].node.get_our_node_id();
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	// Exceed the channel reserve so the next claim moves outbound_capacity_msat 1:1.
+	send_payment(&nodes[0], &[&nodes[1]], 2_000_000);
+
+	let initial_outbound = nodes[1].node.list_channels()[0].outbound_capacity_msat;
+	assert!(initial_outbound > 0);
+	let amount_msat = 100_000;
+	let (preimage, hash, _, _) = route_payment(&nodes[0], &[&nodes[1]], amount_msat);
+	let details = &nodes[1].node.list_channels()[0];
+	assert_eq!(details.outbound_capacity_msat, initial_outbound);
+	assert_eq!(details.pending_inbound_htlcs.len(), 1);
+	assert_eq!(details.pending_inbound_htlcs[0].state, Some(InboundHTLCStateDetails::Committed));
+
+	nodes[0].node.peer_disconnected(node_1_id);
+	nodes[1].node.peer_disconnected(node_0_id);
+	nodes[1].node.claim_funds(preimage);
+	check_added_monitors(&nodes[1], 1);
+	expect_payment_claimed!(nodes[1], hash, amount_msat);
+	let details = &nodes[1].node.list_channels()[0];
+	assert_eq!(details.outbound_capacity_msat, initial_outbound);
+	assert_eq!(details.pending_inbound_htlcs.len(), 1);
+	assert_eq!(
+		details.pending_inbound_htlcs[0].state,
+		Some(InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill)
+	);
+
+	connect_nodes(&nodes[0], &nodes[1]);
+	let reestablish_0 = get_chan_reestablish_msgs!(&nodes[0], &nodes[1]);
+	let reestablish_1 = get_chan_reestablish_msgs!(&nodes[1], &nodes[0]);
+	nodes[1].node.handle_channel_reestablish(node_0_id, &reestablish_0[0]);
+	check_added_monitors(&nodes[1], 1);
+	let updates = nodes[1]
+		.node
+		.get_and_clear_pending_msg_events()
+		.into_iter()
+		.find_map(|ev| match ev {
+			MessageSendEvent::UpdateHTLCs { updates, .. } => Some(updates),
+			_ => None,
+		})
+		.unwrap();
+	assert_eq!(updates.update_fulfill_htlcs.len(), 1);
+	let details = &nodes[1].node.list_channels()[0];
+	assert_eq!(details.outbound_capacity_msat, initial_outbound + amount_msat);
+	assert_eq!(details.pending_inbound_htlcs.len(), 1);
+	assert_eq!(
+		details.pending_inbound_htlcs[0].state,
+		Some(InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFulfill)
+	);
+
+	nodes[0].node.handle_channel_reestablish(node_1_id, &reestablish_1[0]);
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[0].node.handle_update_fulfill_htlc(node_1_id, updates.update_fulfill_htlcs[0].clone());
+	expect_payment_sent(&nodes[0], preimage, None, false, false);
+	do_commitment_signed_dance(&nodes[0], &nodes[1], &updates.commitment_signed, false, false);
+	let details = &nodes[1].node.list_channels()[0];
+	assert_eq!(details.outbound_capacity_msat, initial_outbound + amount_msat);
+	assert!(details.pending_inbound_htlcs.is_empty());
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	assert!(matches!(events[0], Event::PaymentPathSuccessful { .. }));
 }
