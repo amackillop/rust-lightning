@@ -821,7 +821,7 @@ impl<B: BroadcasterInterface, C: CoinSelectionSource, SP: SignerProvider, L: Log
 			log_info!(self.logger, "Broadcasting {}", log_tx!(htlc_tx));
 			self.broadcaster.broadcast_transactions(&[(
 				&htlc_tx,
-				TransactionType::UnilateralClose { counterparty_node_id, channel_id },
+				TransactionType::Claim { counterparty_node_id, channel_id },
 			)]);
 		}
 
@@ -1144,18 +1144,21 @@ mod tests {
 			.collect();
 
 		// A failed two-HTLC batch must retry one HTLC, then either stop or claim both separately.
+		let channel_id = ChannelId([42; 32]);
+		let counterparty_node_id = PublicKey::from_slice(&[2; 33]).unwrap();
 		handler.handle_event(&BumpTransactionEvent::HTLCResolution {
-			channel_id: ChannelId([42; 32]),
-			counterparty_node_id: PublicKey::from_slice(&[2; 33]).unwrap(),
+			channel_id,
+			counterparty_node_id,
 			claim_id,
 			target_feerate_sat_per_1000_weight: 1000,
 			htlc_descriptors: htlc_descriptors.clone(),
 			tx_lock_time: LockTime::ZERO,
 		});
 		assert!(source.expected_selects.lock().unwrap().is_empty());
-		let transactions = broadcaster.txn_broadcast();
+		let transactions = broadcaster.txn_broadcast_with_types();
 		assert_eq!(transactions.len(), if fund_singletons { 2 } else { 0 });
-		for (tx, descriptor) in transactions.iter().zip(&htlc_descriptors) {
+		for ((tx, tx_type), descriptor) in transactions.iter().zip(&htlc_descriptors) {
+			assert_eq!(*tx_type, TransactionType::Claim { counterparty_node_id, channel_id });
 			assert_eq!(tx.input.len(), 2);
 			assert_eq!(tx.input[0].previous_output, descriptor.outpoint());
 			assert!(!tx.input[0].witness.is_empty());
