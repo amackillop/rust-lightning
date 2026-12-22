@@ -3282,7 +3282,7 @@ mod tests {
 		assert_eq!(sweep_tx_0, sweep_tx_1);
 
 		// A higher fee estimate must produce a replacement, while older versions remain tracked.
-		*nodes[0].fee_estimator.sat_per_kw.lock().unwrap() *= 2;
+		*nodes[0].fee_estimator.sat_per_kw.lock().unwrap() *= 4;
 		advance_chain(&mut nodes[0], 1);
 		assert_eq!(nodes[0].sweeper.tracked_spendable_outputs().len(), 1);
 		let sweep_tx_2 = wait_for_sweep_tx();

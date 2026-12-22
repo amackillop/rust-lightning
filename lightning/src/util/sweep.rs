@@ -1735,6 +1735,147 @@ mod tests {
 			.any(|o| o.status.latest_spending_tx().is_none()));
 	}
 
+	fn restart(sweeper: &TestSweeper) -> TestSweeper {
+		let inner = &sweeper.sweeper;
+		let store = Arc::clone(&inner.kv_store.0);
+		let bytes = KVStoreSync::read(
+			&*store,
+			OUTPUT_SWEEPER_PERSISTENCE_PRIMARY_NAMESPACE,
+			OUTPUT_SWEEPER_PERSISTENCE_SECONDARY_NAMESPACE,
+			OUTPUT_SWEEPER_PERSISTENCE_KEY,
+		)
+		.unwrap();
+		let destination = inner.output_spender.get_destination_script([0; 32]).unwrap();
+		let args = (
+			Arc::clone(&inner.broadcaster),
+			Arc::clone(&inner.fee_estimator),
+			inner.chain_data_source.clone(),
+			Arc::clone(&inner.output_spender),
+			Arc::new(SweepDestination(Mutex::new(Ok(destination)))),
+			store,
+			Arc::clone(&inner.logger),
+		);
+		<(BlockLocator, TestSweeper)>::read(&mut &bytes[..], args).unwrap().1
+	}
+
+	fn set_feerate(sweeper: &TestSweeper, sat_per_kw: u32) {
+		*sweeper.sweeper.fee_estimator.sat_per_kw.lock().unwrap() = sat_per_kw;
+	}
+
+	fn fee(tx: &Transaction, input_value: u64) -> u64 {
+		input_value - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>()
+	}
+
+	fn assert_latest_spend(
+		sweeper: &TestSweeper, descriptor: &SpendableOutputDescriptor, tx: &Transaction,
+	) {
+		let output = sweeper
+			.tracked_spendable_outputs()
+			.into_iter()
+			.find(|o| &o.descriptor == descriptor)
+			.unwrap();
+		assert_eq!(output.status.latest_spending_tx(), Some(tx));
+		assert_eq!(
+			output.status.latest_broadcast_height(),
+			Some(sweeper.current_best_block().height)
+		);
+	}
+
+	fn assert_replaces(replacement: &Transaction, original: &Transaction, input_value: u64) {
+		let (new_fee, old_fee) = (fee(replacement, input_value), fee(original, input_value));
+		assert!(
+			new_fee
+				>= old_fee
+					+ fee_for_weight(
+						INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT as u32,
+						replacement.weight().to_wu()
+					),
+			"A replacement must pay for its own relay on top of the original's fee"
+		);
+		assert!(
+			new_fee as u128 * original.weight().to_wu() as u128
+				> old_fee as u128 * replacement.weight().to_wu() as u128,
+			"A replacement must pay a strictly higher feerate than the original"
+		);
+	}
+
+	#[test]
+	fn sweep_rebroadcasts_its_spend_until_a_replacement_can_relay() {
+		let sweeper = test_sweeper(1_000);
+		let descriptor = sweep_descriptor(&sweeper, 0, 100_000);
+		track(&sweeper, vec![descriptor.clone()]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let original = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+
+		for sat_per_kw in [1_001, 1_000, 1_252, 500, 253] {
+			set_feerate(&sweeper, sat_per_kw);
+			next_block(&sweeper);
+			sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+			assert_eq!(
+				sweeper.sweeper.broadcaster.txn_broadcast(),
+				vec![original.clone()],
+				"At {sat_per_kw} sat/kW the original must be rebroadcast unchanged"
+			);
+			assert_latest_spend(&sweeper, &descriptor, &original);
+		}
+
+		set_feerate(&sweeper, 2_000);
+		next_block(&sweeper);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let replacement = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		assert_ne!(replacement, original);
+		assert_replaces(&replacement, &original, 100_000);
+		assert_latest_spend(&sweeper, &descriptor, &replacement);
+	}
+
+	#[test]
+	fn sweep_rebroadcasts_its_persisted_spend_after_a_restart() {
+		let sweeper = test_sweeper(1_000);
+		let descriptor = sweep_descriptor(&sweeper, 0, 100_000);
+		track(&sweeper, vec![descriptor.clone()]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let original = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+
+		let restarted = restart(&sweeper);
+		next_block(&restarted);
+		restarted.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		assert_eq!(restarted.sweeper.broadcaster.txn_broadcast(), vec![original.clone()]);
+		assert_latest_spend(&restarted, &descriptor, &original);
+
+		set_feerate(&restarted, 2_000);
+		next_block(&restarted);
+		restarted.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let replacement = restarted.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		assert_replaces(&replacement, &original, 100_000);
+		assert_latest_spend(&restarted, &descriptor, &replacement);
+	}
+
+	#[test]
+	fn sweep_rebroadcasts_a_pending_batch_beside_an_uneconomic_output() {
+		let sweeper = test_sweeper(10_000);
+		let pending = sweep_descriptor(&sweeper, 0, 100_000);
+		track(&sweeper, vec![pending.clone()]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let original = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		// Worth less than the fee for its own input at this estimate.
+		let small = sweep_descriptor(&sweeper, 1, 1_000);
+		track(&sweeper, vec![small.clone()]);
+
+		for _ in 0..2 {
+			next_block(&sweeper);
+			sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+			assert_eq!(sweeper.sweeper.broadcaster.txn_broadcast(), vec![original.clone()]);
+			assert_latest_spend(&sweeper, &pending, &original);
+
+			let tracked = sweeper.tracked_spendable_outputs();
+			sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+			assert!(sweeper.sweeper.broadcaster.txn_broadcast().is_empty());
+			assert_eq!(sweeper.tracked_spendable_outputs(), tracked);
+			assert!(tracked.iter().any(|o| o.descriptor == small
+				&& matches!(o.status, OutputSpendStatus::PendingInitialBroadcast { .. })));
+		}
+	}
+
 	struct DummyBroadcaster;
 	impl BroadcasterInterface for DummyBroadcaster {
 		fn broadcast_transactions(&self, _: &[(&Transaction, TransactionType)]) {}
