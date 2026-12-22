@@ -1406,12 +1406,12 @@ mod tests {
 		Arc<TestChainSource>,
 		Arc<TestStore>,
 		Arc<TestLogger>,
-		Arc<KeysManager<Arc<TestLogger>>>,
+		Arc<KeysManager>,
 	>;
 
 	fn test_sweeper(feerate: u32) -> TestSweeper {
 		let logger = Arc::new(TestLogger::new());
-		let keys = Arc::new(KeysManager::new(&[42; 32], 0, 0, false, Arc::clone(&logger)));
+		let keys = Arc::new(KeysManager::new(&[42; 32], 0, 0, false));
 		let destination = keys.get_destination_script([0; 32]).unwrap();
 		let broadcaster = Arc::new(TestBroadcaster::new(bitcoin::Network::Testnet));
 		broadcaster.blocks.lock().unwrap()[0].1 = 1_000;
