@@ -844,15 +844,7 @@ where
 				return Ok(Some(tx.clone()));
 			}
 		}
-		let uneconomic_input = descriptors.iter().any(|d| {
-			self.output_value(d)
-				<= fee_for_weight(
-					tx_feerate,
-					self.output_spender.get_spendable_output_input_weight(d),
-				)
-		});
-		if uneconomic_input
-			|| weight > MAX_STANDARD_TX_WEIGHT as u64
+		if weight > MAX_STANDARD_TX_WEIGHT as u64
 			|| input_value
 				< fee_for_weight(tx_feerate, weight)
 					+ change_destination_script.minimal_non_dust().to_sat()
@@ -1826,6 +1818,37 @@ mod tests {
 		assert_ne!(replacement, original);
 		assert_replaces(&replacement, &original, 100_000);
 		assert_latest_spend(&sweeper, &descriptor, &replacement);
+	}
+
+	#[test]
+	fn sweep_replaces_a_batch_with_an_input_that_became_uneconomic() {
+		let sweeper = test_sweeper(1_000);
+		let large = sweep_descriptor(&sweeper, 0, 100_000);
+		let small = sweep_descriptor(&sweeper, 1, 1_000);
+		let small_weight = sweeper.sweeper.output_spender.get_spendable_output_input_weight(&small);
+		assert!(fee_for_weight(1_000, small_weight) < 1_000);
+		assert!(fee_for_weight(10_000, small_weight) > 1_000);
+		let inputs = |tx: &Transaction| {
+			let mut inputs: Vec<_> = tx.input.iter().map(|i| i.previous_output).collect();
+			inputs.sort();
+			inputs
+		};
+		track(&sweeper, vec![large.clone(), small.clone()]);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let original = sweeper.sweeper.broadcaster.txn_broadcast().pop().unwrap();
+		assert_eq!(original.input.len(), 2);
+
+		set_feerate(&sweeper, 10_000);
+		next_block(&sweeper);
+		sweeper.regenerate_and_broadcast_spend_if_necessary().unwrap();
+		let mut txs = sweeper.sweeper.broadcaster.txn_broadcast();
+		assert_eq!(txs.len(), 1);
+		let replacement = txs.pop().unwrap();
+		assert_ne!(replacement, original, "A small input must not hold back the batch's fee bump");
+		assert_eq!(inputs(&replacement), inputs(&original));
+		assert_replaces(&replacement, &original, 101_000);
+		assert_latest_spend(&sweeper, &large, &replacement);
+		assert_latest_spend(&sweeper, &small, &replacement);
 	}
 
 	#[test]
