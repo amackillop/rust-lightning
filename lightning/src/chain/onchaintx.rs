@@ -20,13 +20,15 @@ use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::secp256k1;
 use bitcoin::secp256k1::{ecdsa::Signature, PublicKey, Secp256k1};
 use bitcoin::transaction::OutPoint as BitcoinOutPoint;
-use bitcoin::transaction::Transaction;
+use bitcoin::transaction::{Transaction, TxOut};
 
 use crate::chain::chaininterface::ConfirmationTarget;
 use crate::chain::chaininterface::{
 	BroadcasterInterface, FeeEstimator, LowerBoundedFeeEstimator, TransactionType,
 };
-use crate::chain::channelmonitor::ANTI_REORG_DELAY;
+use crate::chain::channelmonitor::{
+	ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY,
+};
 use crate::chain::package::{PackageSolvingData, PackageTemplate};
 use crate::chain::transaction::MaybeSignedTransaction;
 use crate::chain::ClaimId;
@@ -193,6 +195,26 @@ pub(crate) enum FeerateStrategy {
 	/// We must force a bump of the most recently used feerate, either by using the current feerate
 	/// estimate if it's higher, or manually bumping.
 	ForceBump,
+}
+
+/// Returns the index and output of the holder anchor in `tx`, a commitment transaction of an
+/// anchor channel.
+fn find_anchor_output<'a>(
+	tx: &'a Transaction, channel_parameters: &ChannelTransactionParameters,
+) -> Option<(u32, &'a TxOut)> {
+	let features = &channel_parameters.channel_type_features;
+	let script_pubkey = if features.supports_anchors_zero_fee_htlc_tx() {
+		let funding_pubkey = &channel_parameters.holder_pubkeys.funding_pubkey;
+		get_keyed_anchor_redeemscript(funding_pubkey).to_p2wsh()
+	} else {
+		debug_assert!(features.supports_anchor_zero_fee_commitments());
+		shared_anchor_script_pubkey()
+	};
+	tx.output
+		.iter()
+		.enumerate()
+		.find(|(_, txout)| txout.script_pubkey == script_pubkey)
+		.map(|(idx, txout)| (idx as u32, txout))
 }
 
 /// OnchainTxHandler receives claiming requests, aggregates them if it's sound, broadcast and
@@ -696,16 +718,7 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 					// We'll locate an anchor output we can spend within the commitment transaction.
 					let channel_parameters = output.channel_parameters.as_ref()
 						.unwrap_or(self.channel_parameters());
-					let funding_pubkey = &channel_parameters.holder_pubkeys.funding_pubkey;
-					let script_pubkey = if channel_parameters.channel_type_features.supports_anchors_zero_fee_htlc_tx() {
-						get_keyed_anchor_redeemscript(funding_pubkey).to_p2wsh()
-					} else {
-						debug_assert!(channel_parameters.channel_type_features.supports_anchor_zero_fee_commitments());
-						shared_anchor_script_pubkey()
-					};
-					let anchor_output = tx.output.iter().enumerate()
-						.find(|(_, txout)| txout.script_pubkey == script_pubkey)
-						.map(|(idx, txout)| (idx as u32, txout));
+					let anchor_output = find_anchor_output(&tx, channel_parameters);
 					match anchor_output {
 						// An anchor output was found, so we should yield a funding event externally.
 						Some((idx, _)) => {
@@ -738,6 +751,77 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 			})
 		}
 		None
+	}
+
+	/// See [`ChannelMonitor::open_bump_claims`].
+	///
+	/// [`ChannelMonitor::open_bump_claims`]: crate::chain::channelmonitor::ChannelMonitor::open_bump_claims
+	pub(super) fn open_bump_claims(&self) -> Vec<OpenBumpClaim> {
+		let mut confirmed_claims = new_hash_map();
+		for entry in self.onchain_events_awaiting_threshold_conf.iter() {
+			if let OnchainEvent::Claim { claim_id } = entry.event {
+				let spend = ConfirmedSpend { txid: entry.txid, height: entry.height };
+				confirmed_claims.insert(claim_id, spend);
+			}
+		}
+
+		let mut claims = Vec::new();
+		for (claim_id, package) in self.pending_claim_requests.iter() {
+			let confirmed_spend = confirmed_claims.get(claim_id).copied();
+			self.extend_open_bump_claims(package, Some(*claim_id), confirmed_spend, &mut claims);
+		}
+		for package in self.locktimed_packages.values().flatten() {
+			self.extend_open_bump_claims(package, None, None, &mut claims);
+		}
+		for entry in self.onchain_events_awaiting_threshold_conf.iter() {
+			if let OnchainEvent::ContentiousOutpoint { ref package } = entry.event {
+				let spend = ConfirmedSpend { txid: entry.txid, height: entry.height };
+				self.extend_open_bump_claims(package, None, Some(spend), &mut claims);
+			}
+		}
+		claims
+	}
+
+	fn extend_open_bump_claims(
+		&self, package: &PackageTemplate, claim_id: Option<ClaimId>,
+		confirmed_spend: Option<ConfirmedSpend>, claims: &mut Vec<OpenBumpClaim>,
+	) {
+		if !package.requires_external_funding() {
+			return;
+		}
+		for (outpoint, solving_data) in package.outpoints_and_inputs() {
+			let (outpoint, kind) = match solving_data {
+				PackageSolvingData::CounterpartyOfferedHTLCOutput(_)
+				| PackageSolvingData::CounterpartyReceivedHTLCOutput(_) => continue,
+				PackageSolvingData::HolderFundingOutput(output) => {
+					let channel_parameters =
+						output.channel_parameters.as_ref().unwrap_or(self.channel_parameters());
+					let holder_commitment = output
+						.commitment_tx
+						.as_ref()
+						.unwrap_or(self.current_holder_commitment_tx());
+					let built = holder_commitment.trust().built_transaction();
+					let (vout, txout) =
+						match find_anchor_output(&built.transaction, channel_parameters) {
+							Some(anchor) => anchor,
+							None => continue,
+						};
+					let amount_sat = txout.value.to_sat();
+					(
+						BitcoinOutPoint { txid: built.txid, vout },
+						OpenBumpClaimKind::ChannelCloseAnchor { amount_sat },
+					)
+				},
+				PackageSolvingData::HolderHTLCOutput(output) => (
+					*outpoint,
+					output.open_bump_claim_kind(package.counterparty_spendable_height()),
+				),
+				PackageSolvingData::RevokedHTLCOutput(_) | PackageSolvingData::RevokedOutput(_) => {
+					continue
+				},
+			};
+			claims.push(OpenBumpClaim { claim_id, outpoint, kind, confirmed_spend });
+		}
 	}
 
 	#[rustfmt::skip]

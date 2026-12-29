@@ -100,6 +100,8 @@ mod monitor_tests;
 #[allow(unused_mut)]
 mod offers_tests;
 #[cfg(test)]
+mod open_bump_claims_tests;
+#[cfg(test)]
 #[allow(unused_mut)]
 mod onion_route_tests;
 #[cfg(test)]

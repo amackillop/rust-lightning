@@ -27,7 +27,9 @@ use crate::chain::chaininterface::{
 	compute_feerate_sat_per_1000_weight, ConfirmationTarget, FeeEstimator,
 	FEERATE_FLOOR_SATS_PER_KW, INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
 };
-use crate::chain::channelmonitor::COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE;
+use crate::chain::channelmonitor::{
+	OpenBumpClaimKind, COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE,
+};
 use crate::chain::onchaintx::{FeerateStrategy, OnchainTxHandler};
 use crate::chain::transaction::MaybeSignedTransaction;
 use crate::ln::chan_utils::{
@@ -497,6 +499,22 @@ impl HolderHTLCOutput {
 			channel_type_features,
 			htlc_descriptor: Some(htlc_descriptor),
 			outpoint_confirmation_height: Some(outpoint_confirmation_height),
+		}
+	}
+
+	/// `fallback_cltv_expiry` is used for HTLC-Success claims written without a descriptor, which
+	/// do not otherwise record the HTLC's expiry.
+	pub(crate) fn open_bump_claim_kind(&self, fallback_cltv_expiry: u32) -> OpenBumpClaimKind {
+		let cltv_expiry = self
+			.htlc_descriptor
+			.as_ref()
+			.map(|descriptor| descriptor.htlc.cltv_expiry)
+			.or_else(|| (self.cltv_expiry != 0).then_some(self.cltv_expiry))
+			.unwrap_or(fallback_cltv_expiry);
+		OpenBumpClaimKind::HolderHtlc {
+			has_preimage: self.preimage.is_some(),
+			cltv_expiry,
+			amount_sat: self.amount_msat / 1000,
 		}
 	}
 
@@ -1271,6 +1289,14 @@ impl PackageTemplate {
 	}
 	pub(crate) fn set_timer(&mut self, new_timer: u32) {
 		self.height_timer = new_timer;
+	}
+	pub(crate) fn counterparty_spendable_height(&self) -> u32 {
+		self.counterparty_spendable_height
+	}
+	pub(crate) fn outpoints_and_inputs(
+		&self,
+	) -> impl ExactSizeIterator<Item = (&BitcoinOutPoint, &PackageSolvingData)> {
+		self.inputs.iter().map(|(o, i)| (o, i))
 	}
 	pub(crate) fn outpoints(&self) -> Vec<&BitcoinOutPoint> {
 		self.inputs.iter().map(|(o, _)| o).collect()
