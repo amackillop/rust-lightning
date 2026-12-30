@@ -1349,9 +1349,9 @@ const PRECISION_LOWER_BOUND_DENOMINATOR: u64 = log_approx::LOWER_BITS_BOUND;
 const AMOUNT_PENALTY_DIVISOR: u64 = 1 << 20;
 const BASE_AMOUNT_PENALTY_DIVISOR: u64 = 1 << 30;
 
-/// Raises three `f64`s to the 9th power, without `powi` because it requires `std` (dunno why).
+/// Raises three `f32`s to the 9th power, without `powi` because it requires `std` (dunno why).
 #[inline(always)]
-fn three_f64_pow_9(a: f64, b: f64, c: f64) -> (f64, f64, f64) {
+fn three_f32_pow_9(a: f32, b: f32, c: f32) -> (f32, f32, f32) {
 	let (a2, b2, c2) = (a * a, b * b, c * c);
 	let (a4, b4, c4) = (a2 * a2, b2 * b2, c2 * c2);
 	(a * a4 * a4, b * b4 * b4, c * c4 * c4)
@@ -1395,11 +1395,11 @@ fn linear_success_probability(
 fn nonlinear_success_probability(
 	total_inflight_amount_msat: u64, min_liquidity_msat: u64, max_liquidity_msat: u64,
 	capacity_msat: u64, min_zero_implies_no_successes: bool,
-) -> (f64, f64) {
-	let capacity = capacity_msat as f64;
-	let max = (max_liquidity_msat as f64) / capacity;
-	let min = (min_liquidity_msat as f64) / capacity;
-	let amount = (total_inflight_amount_msat as f64) / capacity;
+) -> (f32, f32) {
+	let capacity = capacity_msat as f32;
+	let max = (max_liquidity_msat as f32) / capacity;
+	let min = (min_liquidity_msat as f32) / capacity;
+	let amount = (total_inflight_amount_msat as f32) / capacity;
 
 	// Assume the channel has a probability density function of
 	// `128 * (1/256 + 9*(x - 0.5)^8)` for values from 0 to 1 (where 1 is the channel's
@@ -1413,15 +1413,43 @@ fn nonlinear_success_probability(
 	// Note that we don't bother to normalize the CDF to total to 1 (using the 128
 	// multiple), as it will come out in the division of num / den.
 	let (max_norm, min_norm, amt_norm) = (max - 0.5, min - 0.5, amount - 0.5);
-	let (max_pow, min_pow, amt_pow) = three_f64_pow_9(max_norm, min_norm, amt_norm);
+	let (max_pow, min_pow, amt_pow) = three_f32_pow_9(max_norm, min_norm, amt_norm);
 	let (max_v, min_v, amt_v) = (max_pow + max_norm / 256.0, min_pow + min_norm / 256.0, amt_pow + amt_norm / 256.0);
 	let mut denominator = max_v - min_v;
 	let numerator = max_v - amt_v;
 
 	if min_zero_implies_no_successes && min_liquidity_msat == 0 {
-		denominator = denominator * (MIN_ZERO_IMPLIES_NO_SUCCESSES_PENALTY_ON_64 as f64) / 64.0;
+		denominator = scale_min_zero_denominator(denominator);
 	}
 
+	(numerator, denominator)
+}
+
+#[inline(always)]
+fn scale_min_zero_denominator(denominator: f32) -> f32 {
+	denominator * (MIN_ZERO_IMPLIES_NO_SUCCESSES_PENALTY_ON_64 as f32) / 64.0
+}
+
+/// Converts the output of [`nonlinear_success_probability`] to integers, with
+/// `numerator <= denominator` and `0 < denominator <= 1 << 30`.
+#[inline(always)]
+fn nonlinear_probability_to_integers(numerator: f32, denominator: f32) -> (u64, u64) {
+	// Because our numerator and denominator max out at 0.0078125 we need to multiply them
+	// by quite a large factor to get something useful (ideally in the 2^30 range).
+	const BILLIONISH: f32 = 1024.0 * 1024.0 * 1024.0 * 64.0;
+	const LIMIT: u64 = 1 << 30;
+	debug_assert!(numerator.is_finite() && denominator.is_finite());
+	let raw_den = ((denominator * BILLIONISH) as u64).saturating_add(1);
+	let raw_num = ((numerator * BILLIONISH) as u64).saturating_add(1);
+	debug_assert!(
+		raw_den <= LIMIT,
+		"Got large denominator ({}) from float {}.",
+		raw_den,
+		denominator
+	);
+	debug_assert!(raw_num <= raw_den, "Got numerator ({}) > denominator ({}).", raw_num, raw_den);
+	let denominator = raw_den.min(LIMIT);
+	let numerator = raw_num.min(denominator);
 	(numerator, denominator)
 }
 
@@ -1448,7 +1476,8 @@ fn success_probability_float(
 		let (numerator, denominator) = linear_success_probability(total_inflight_amount_msat, min_liquidity_msat, max_liquidity_msat, min_zero_implies_no_successes);
 		(numerator as f64, denominator as f64)
 	} else {
-		nonlinear_success_probability(total_inflight_amount_msat, min_liquidity_msat, max_liquidity_msat, capacity_msat, min_zero_implies_no_successes)
+		let (numerator, denominator) = nonlinear_success_probability(total_inflight_amount_msat, min_liquidity_msat, max_liquidity_msat, capacity_msat, min_zero_implies_no_successes);
+		(numerator as f64, denominator as f64)
 	}
 }
 
@@ -1475,15 +1504,7 @@ fn success_probability(
 			total_inflight_amount_msat, min_liquidity_msat, max_liquidity_msat, capacity_msat,
 			min_zero_implies_no_successes,
 		);
-
-		// Because our numerator and denominator max out at 0.0078125 we need to multiply them
-		// by quite a large factor to get something useful (ideally in the 2^30 range).
-		const BILLIONISH: f64 = 1024.0 * 1024.0 * 1024.0 * 64.0;
-		let numerator = (num * BILLIONISH) as u64 + 1;
-		let denominator = (den * BILLIONISH) as u64 + 1;
-		debug_assert!(numerator <= 1 << 30, "Got large numerator ({}) from float {}.", numerator, num);
-		debug_assert!(denominator <= 1 << 30, "Got large denominator ({}) from float {}.", denominator, den);
-		(numerator, denominator)
+		nonlinear_probability_to_integers(num, den)
 	}
 }
 
@@ -1506,6 +1527,8 @@ impl<
 		let min_liquidity_msat = core::cmp::min(self.min_liquidity_msat(), max_liquidity_msat);
 
 		let mut res = 0;
+		// Unscaled nonlinear (num, den) over [0, available_capacity]; fallback must scale den.
+		let mut unprobed_probability = None;
 		if score_params.liquidity_penalty_multiplier_msat != 0 ||
 		   score_params.liquidity_penalty_amount_multiplier_msat != 0 {
 			if total_inflight_amount_msat <= min_liquidity_msat {
@@ -1519,10 +1542,17 @@ impl<
 						score_params.liquidity_penalty_multiplier_msat,
 						score_params.liquidity_penalty_amount_multiplier_msat);
 			} else {
-				let (numerator, denominator) = success_probability(
-					total_inflight_amount_msat, min_liquidity_msat, max_liquidity_msat,
-					available_capacity, score_params, false,
-				);
+				let (numerator, denominator) = if score_params.linear_success_probability {
+					linear_success_probability(total_inflight_amount_msat, min_liquidity_msat,
+						max_liquidity_msat, false)
+				} else {
+					let (num, den) = nonlinear_success_probability(total_inflight_amount_msat,
+						min_liquidity_msat, max_liquidity_msat, available_capacity, false);
+					if min_liquidity_msat == 0 && max_liquidity_msat == available_capacity {
+						unprobed_probability = Some((num, den));
+					}
+					nonlinear_probability_to_integers(num, den)
+				};
 				if denominator - numerator < denominator / PRECISION_LOWER_BOUND_DENOMINATOR {
 					// If the failure probability is < 1.5625% (as 1 - numerator/denominator < 1/64),
 					// don't bother trying to use the log approximation as it gets too noisy to be
@@ -1565,10 +1595,14 @@ impl<
 				// If we don't have any valid points (or, once decayed, we have less than a full
 				// point), redo the non-historical calculation with no liquidity bounds tracked and
 				// the historical penalty multipliers.
-				let (numerator, denominator) = success_probability(
-					total_inflight_amount_msat, 0, available_capacity, available_capacity,
-					score_params, true,
-				);
+				let (numerator, denominator) = match unprobed_probability {
+					Some((num, den)) =>
+						nonlinear_probability_to_integers(num, scale_min_zero_denominator(den)),
+					None => success_probability(
+						total_inflight_amount_msat, 0, available_capacity, available_capacity,
+						score_params, true,
+					),
+				};
 				let negative_log10_times_2048 =
 					log_approx::negative_log10_times_2048(numerator, denominator);
 				res = res.saturating_add(Self::combined_penalty_msat(amount_msat, negative_log10_times_2048,
@@ -2662,8 +2696,10 @@ impl Readable for ChannelLiquidity {
 #[cfg(test)]
 mod tests {
 	use super::{
-		ChannelLiquidity, HistoricalLiquidityTracker, ProbabilisticScorer,
+		log_approx, success_probability, success_probability_float, ChannelLiquidity,
+		DirectedChannelLiquidity, HistoricalLiquidityTracker, ProbabilisticScorer,
 		ProbabilisticScoringDecayParameters, ProbabilisticScoringFeeParameters,
+		MIN_ZERO_IMPLIES_NO_SUCCESSES_PENALTY_ON_64, PRECISION_LOWER_BOUND_DENOMINATOR,
 	};
 	use crate::blinded_path::BlindedHop;
 	use crate::util::config::UserConfig;
@@ -2715,6 +2751,201 @@ mod tests {
 
 	fn target_node_id() -> NodeId {
 		NodeId::from_pubkey(&target_pubkey())
+	}
+
+	const PARITY_MULTIPLIER_MSAT: u64 = 2048 * 1_000;
+	const TABLE_STEP_MSAT: u64 = 14 * PARITY_MULTIPLIER_MSAT / 2048;
+
+	fn penalty_params(live: u64, historical: u64) -> ProbabilisticScoringFeeParameters {
+		ProbabilisticScoringFeeParameters {
+			liquidity_penalty_multiplier_msat: live,
+			historical_liquidity_penalty_multiplier_msat: historical,
+			linear_success_probability: false,
+			..ProbabilisticScoringFeeParameters::zero_penalty()
+		}
+	}
+
+	/// The penalty for a channel without historical data whose liquidity lies in `[min, max]`.
+	fn band_penalty(
+		amount: u64, min: u64, max: u64, capacity: u64, params: &ProbabilisticScoringFeeParameters,
+	) -> u64 {
+		let history = HistoricalLiquidityTracker::new();
+		let max_offset = capacity - max;
+		DirectedChannelLiquidity {
+			min_liquidity_offset_msat: &min,
+			max_liquidity_offset_msat: &max_offset,
+			liquidity_history: history.as_directed(true),
+			capacity_msat: capacity,
+			last_updated: &Duration::ZERO,
+			offset_history_last_updated: &Duration::ZERO,
+			last_datapoint_time: &Duration::ZERO,
+		}
+		.penalty_msat(amount, 0, Duration::ZERO, params)
+	}
+
+	fn nonlinear_success_probability_f64(
+		amount: u64, min: u64, max: u64, capacity: u64, min_zero_implies_no_successes: bool,
+	) -> (f64, f64) {
+		let cdf = |msat: u64| {
+			let norm = msat as f64 / capacity as f64 - 0.5;
+			let norm_2 = norm * norm;
+			let norm_4 = norm_2 * norm_2;
+			norm * norm_4 * norm_4 + norm / 256.0
+		};
+		let numerator = cdf(max) - cdf(amount);
+		let mut denominator = cdf(max) - cdf(min);
+		if min_zero_implies_no_successes && min == 0 {
+			denominator *= MIN_ZERO_IMPLIES_NO_SUCCESSES_PENALTY_ON_64 as f64 / 64.0;
+		}
+		(numerator, denominator)
+	}
+
+	/// The `f64` counterpart of [`band_penalty`], for the live or the historical fallback term.
+	fn band_penalty_f64(amount: u64, min: u64, max: u64, capacity: u64, historical: bool) -> u64 {
+		let (min, max) = if historical { (0, capacity) } else { (min, max) };
+		let (num, den) = nonlinear_success_probability_f64(amount, min, max, capacity, historical);
+		let billionish = (1u64 << 36) as f64;
+		let (num, den) = ((num * billionish) as u64 + 1, (den * billionish) as u64 + 1);
+		if !historical && den - num < den / PRECISION_LOWER_BOUND_DENOMINATOR {
+			return 0;
+		}
+		let neg_log = log_approx::negative_log10_times_2048(num, den).min(2 * 2048);
+		neg_log * PARITY_MULTIPLIER_MSAT / 2048
+	}
+
+	fn assert_penalty_parity(amount: u64, min: u64, max: u64, capacity: u64, historical: bool) {
+		let params = if historical {
+			penalty_params(0, PARITY_MULTIPLIER_MSAT)
+		} else {
+			penalty_params(PARITY_MULTIPLIER_MSAT, 0)
+		};
+		let actual = band_penalty(amount, min, max, capacity, &params);
+		let reference = band_penalty_f64(amount, min, max, capacity, historical);
+		let one_side_zero = (actual == 0) != (reference == 0);
+		let steps = if one_side_zero { 2 } else { 1 };
+		let bound = steps * TABLE_STEP_MSAT + reference / 50;
+		assert!(
+			actual.abs_diff(reference) <= bound,
+			"f32 penalty {actual} vs f64 {reference}: amount {amount}, band [{min}, {max}], \
+			capacity {capacity}, historical {historical}",
+		);
+	}
+
+	#[test]
+	fn f32_penalty_matches_f64_on_realistic_bands() {
+		const PPM: u64 = 1_000_000;
+		let capacities_sat =
+			[100_000, 131_071, 1_000_000, 5_000_000, 16_777_215, 50_000_000, 100_000_000];
+		let lower_ppm = [
+			0, 1_000, 10_000, 100_000, 250_000, 450_000, 499_000, 499_500, 500_000, 750_000,
+			900_000, 990_000, 998_000, 999_000,
+		];
+		let width_ppm = [1_000, 2_000, 5_000, 20_000, 100_000, 300_000, 500_000, PPM];
+		for capacity in capacities_sat.iter().map(|sat: &u64| sat * 1000) {
+			let at = |ppm: u64| capacity / PPM * ppm + capacity % PPM * ppm / PPM;
+			for lower in lower_ppm {
+				for width in width_ppm {
+					let (min, max) = (at(lower), at((lower + width).min(PPM)));
+					if max - min < capacity / 1000 {
+						continue;
+					}
+					for percent in 1..100 {
+						let in_band = min + (max - min) / 100 * percent;
+						assert_penalty_parity(in_band, min, max, capacity, false);
+						let of_capacity = capacity / 100 * percent;
+						if of_capacity > min && of_capacity < max {
+							assert_penalty_parity(of_capacity, min, max, capacity, false);
+						}
+					}
+				}
+			}
+			for percent in 1..100 {
+				assert_penalty_parity(capacity / 100 * percent, 0, capacity, capacity, true);
+			}
+		}
+	}
+
+	#[test]
+	fn f32_probability_invariants_hold_on_extreme_bands() {
+		let params = ProbabilisticScoringFeeParameters::default();
+		let penalties = penalty_params(PARITY_MULTIPLIER_MSAT, PARITY_MULTIPLIER_MSAT);
+		for capacity in [1_000, 100_000_000, 2_100_000_000_000_000_000, u64::MAX - 1, u64::MAX] {
+			for width in [1, 1_000] {
+				for min in [0, capacity / 2 - width / 2, capacity / 2, capacity - width] {
+					let min = min.min(capacity - width);
+					let max = min + width;
+					for amount in [min, min + width / 2, max - 1] {
+						for min_zero in [false, true] {
+							let (num, den) =
+								success_probability(amount, min, max, capacity, &params, min_zero);
+							assert!(den > 0 && num <= den && den <= 1 << 30, "{num}/{den}");
+							let (num, den) = success_probability_float(
+								amount, min, max, capacity, &params, min_zero,
+							);
+							assert!(num.is_finite() && den.is_finite(), "{num}/{den}");
+							assert!(num >= 0.0 && den >= 0.0 && num <= den, "{num}/{den}");
+						}
+						assert!(
+							band_penalty(amount, min, max, capacity, &penalties)
+								<= 2 * super::NEGATIVE_LOG10_UPPER_BOUND * PARITY_MULTIPLIER_MSAT
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn unprobed_fallback_reuse_matches_separate_calculation() {
+		let multiplier = PARITY_MULTIPLIER_MSAT;
+		for linear_success_probability in [false, true] {
+			let with = |live, historical| ProbabilisticScoringFeeParameters {
+				linear_success_probability,
+				..penalty_params(live, historical)
+			};
+			for capacity in [100_000_000, 1_000_000_000, 100_000_000_000] {
+				for percent in 1..100 {
+					let amount = capacity / 100 * percent;
+					let (num, den) = success_probability(
+						amount,
+						0,
+						capacity,
+						capacity,
+						&with(0, multiplier),
+						true,
+					);
+					let neg_log = log_approx::negative_log10_times_2048(num, den).min(2 * 2048);
+					let reference = neg_log * multiplier / 2048;
+
+					let live = band_penalty(amount, 0, capacity, capacity, &with(multiplier, 0));
+					let both =
+						band_penalty(amount, 0, capacity, capacity, &with(multiplier, multiplier));
+					assert_eq!(both - live, reference, "amount {amount}, capacity {capacity}");
+				}
+				for (min, max) in [(capacity / 4, capacity), (0, capacity * 3 / 4)] {
+					let amount = min + (max - min) / 2;
+					let (num, den) = success_probability(
+						amount,
+						0,
+						capacity,
+						capacity,
+						&with(0, multiplier),
+						true,
+					);
+					let neg_log = log_approx::negative_log10_times_2048(num, den).min(2 * 2048);
+					let reference = neg_log * multiplier / 2048;
+
+					let live = band_penalty(amount, min, max, capacity, &with(multiplier, 0));
+					let both =
+						band_penalty(amount, min, max, capacity, &with(multiplier, multiplier));
+					assert_eq!(
+						both - live,
+						reference,
+						"probed band [{min}, {max}] reused live estimate"
+					);
+				}
+			}
+		}
 	}
 
 	// `ProbabilisticScorer` tests
