@@ -34,8 +34,8 @@ use crate::ln::channel::{
 	UNFUNDED_CHANNEL_AGE_LIMIT_TICKS,
 };
 use crate::ln::channelmanager::{
-	PaymentId, RAACommitmentOrder, BREAKDOWN_TIMEOUT, DISABLE_GOSSIP_TICKS, ENABLE_GOSSIP_TICKS,
-	MIN_CLTV_EXPIRY_DELTA,
+	PaymentId, RAACommitmentOrder, UnfundedCloseOutcome, BREAKDOWN_TIMEOUT, DISABLE_GOSSIP_TICKS,
+	ENABLE_GOSSIP_TICKS, MIN_CLTV_EXPIRY_DELTA,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{
@@ -10472,4 +10472,182 @@ fn test_dup_htlc_claim_onchain_and_offchain() {
 	// the monitor to generate an HTLCEvent with the preimage via process_pending_monitor_events,
 	// which calls claim_funds_internal a second time.
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY);
+}
+
+#[test]
+fn test_close_unfunded_outbound_v1_channel() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+	let unknown_chan_id = ChannelId([0x42; 32]);
+
+	assert!(matches!(
+		nodes[0].node.close_unfunded_outbound_v1_channel(
+			&unknown_chan_id,
+			&node_c_id,
+			"missing peer".to_owned(),
+		),
+		Err(APIError::ChannelUnavailable { .. })
+	));
+
+	let temp_chan_1 = nodes[0].node.create_channel(node_b_id, 100_000, 0, 1, None, None).unwrap();
+	let _open_msg_1 = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	assert!(matches!(
+		nodes[0].node.close_unfunded_outbound_v1_channel(
+			&unknown_chan_id,
+			&node_b_id,
+			"missing chan".to_owned(),
+		),
+		Err(APIError::ChannelUnavailable { .. })
+	));
+	assert_eq!(
+		nodes[0].node.close_unfunded_outbound_v1_channel(
+			&temp_chan_1,
+			&node_b_id,
+			"timed out waiting for accept_channel".to_owned(),
+		),
+		Ok(UnfundedCloseOutcome::Closed),
+	);
+	assert!(nodes[0].node.list_channels().is_empty());
+	check_closed_events(
+		&nodes[0],
+		&[ExpectedCloseEvent {
+			channel_id: Some(temp_chan_1),
+			reason: Some(ClosureReason::HolderForceClosed {
+				broadcasted_latest_txn: Some(false),
+				message: "timed out waiting for accept_channel".to_owned(),
+			}),
+			counterparty_node_id: Some(node_b_id),
+			channel_capacity_sats: Some(100_000),
+			..Default::default()
+		}],
+	);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+
+	let temp_chan_2 = nodes[0].node.create_channel(node_b_id, 100_000, 0, 2, None, None).unwrap();
+	let open_msg_2 = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	nodes[1].node.handle_open_channel(node_a_id, &open_msg_2);
+	let req_counter_2 = match nodes[1].node.get_and_clear_pending_events().remove(0) {
+		Event::OpenChannelRequest { inbound_channel_request_counter, .. } => {
+			inbound_channel_request_counter
+		},
+		other => panic!("expected OpenChannelRequest, got {:?}", other),
+	};
+
+	assert!(matches!(
+		nodes[1].node.close_unfunded_outbound_v1_channel(
+			&temp_chan_2,
+			&node_a_id,
+			"must not close inbound request".to_owned(),
+		),
+		Err(APIError::APIMisuseError { .. })
+	));
+
+	nodes[1]
+		.node
+		.accept_inbound_channel(&temp_chan_2, &node_a_id, req_counter_2, 22, None)
+		.unwrap();
+	let accept_msg_2 = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+	assert!(matches!(
+		nodes[1].node.close_unfunded_outbound_v1_channel(
+			&temp_chan_2,
+			&node_a_id,
+			"must not close inbound v1".to_owned(),
+		),
+		Err(APIError::APIMisuseError { .. })
+	));
+	assert_eq!(nodes[1].node.list_channels().len(), 1);
+
+	nodes[0].node.handle_accept_channel(node_b_id, &accept_msg_2);
+	let (temporary_channel_id, tx, _) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100_000, 2);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_b_id, tx.clone())
+		.unwrap();
+	let _funding_created_2 =
+		get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id);
+	let chan_id_2 = ChannelId::v1_from_funding_txid(tx.compute_txid().as_byte_array(), 0);
+
+	assert_eq!(
+		nodes[0].node.close_unfunded_outbound_v1_channel(
+			&chan_id_2,
+			&node_b_id,
+			"timed out waiting for funding_signed".to_owned(),
+		),
+		Ok(UnfundedCloseOutcome::Closed),
+	);
+	assert!(nodes[0].node.list_channels().is_empty());
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(events.iter().any(|e| matches!(e, Event::DiscardFunding { channel_id, .. } if *channel_id == chan_id_2)));
+	assert!(events.iter().any(|e| matches!(
+		e,
+		Event::ChannelClosed {
+			channel_id,
+			reason: ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(false), .. },
+			..
+		} if *channel_id == chan_id_2
+	)));
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[1]
+		.node
+		.force_close_broadcasting_latest_txn(&temp_chan_2, &node_a_id, "cleanup".to_owned())
+		.unwrap();
+	let _ = nodes[1].node.get_and_clear_pending_events();
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+
+	let temp_chan_3 = nodes[0].node.create_channel(node_b_id, 100_000, 0, 3, None, None).unwrap();
+	let open_msg_3 = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	nodes[1].node.handle_open_channel(node_a_id, &open_msg_3);
+	let req_counter_3 = match nodes[1].node.get_and_clear_pending_events().remove(0) {
+		Event::OpenChannelRequest { inbound_channel_request_counter, .. } => {
+			inbound_channel_request_counter
+		},
+		other => panic!("expected OpenChannelRequest, got {:?}", other),
+	};
+	nodes[1]
+		.node
+		.accept_inbound_channel(&temp_chan_3, &node_a_id, req_counter_3, 33, None)
+		.unwrap();
+	let accept_msg_3 = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+	nodes[0].node.handle_accept_channel(node_b_id, &accept_msg_3);
+	let (temporary_channel_id, tx_3, _) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100_000, 3);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_b_id, tx_3.clone())
+		.unwrap();
+	let funding_created_3 =
+		get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id);
+	nodes[1].node.handle_funding_created(node_a_id, &funding_created_3);
+	check_added_monitors(&nodes[1], 1);
+	let funding_signed_3 = get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_a_id);
+	nodes[0].node.handle_funding_signed(node_b_id, &funding_signed_3);
+	check_added_monitors(&nodes[0], 1);
+	let chan_id_3 = ChannelId::v1_from_funding_txid(tx_3.compute_txid().as_byte_array(), 0);
+
+	// ChannelPending is still queued; close_unfunded_outbound_v1_channel must return AlreadyFunded.
+	assert_eq!(
+		nodes[0].node.close_unfunded_outbound_v1_channel(
+			&chan_id_3,
+			&node_b_id,
+			"late expiry timer".to_owned(),
+		),
+		Ok(UnfundedCloseOutcome::AlreadyFunded),
+	);
+	assert_eq!(nodes[0].node.list_channels().len(), 1);
+	assert_eq!(nodes[0].node.list_channels()[0].channel_id, chan_id_3);
+	let events_3 = nodes[0].node.get_and_clear_pending_events();
+	assert!(events_3.iter().any(|e| matches!(e, Event::ChannelPending { channel_id, .. } if *channel_id == chan_id_3)));
+	assert!(!events_3.iter().any(|e| matches!(e, Event::ChannelClosed { .. })));
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	let _ = nodes[1].node.get_and_clear_pending_events();
+	let _ = nodes[0].tx_broadcaster.txn_broadcast();
 }

@@ -1231,6 +1231,26 @@ pub(super) struct InteractiveTxMsgError {
 	pub(super) negotiation_failure_reason: Option<NegotiationFailureReason>,
 }
 
+pub(super) enum CancelFundingResult {
+	Canceled(InteractiveTxMsgError),
+	AlreadySigned,
+	NotFound,
+}
+
+pub(super) enum UnfundedOutboundV1Check {
+	UnfundedOutboundV1,
+	Funded,
+	OtherUnfunded,
+}
+
+struct CancelFundingPlan {
+	cancel_queued: bool,
+	has_negotiation: bool,
+	made_contribution: bool,
+	cancel_negotiation: bool,
+	already_signed: bool,
+}
+
 impl InteractiveTxMsgError {
 	fn new(
 		err: ChannelError, splice_funding_failed: impl IntoIterator<Item = SpliceFundingFailed>,
@@ -1661,6 +1681,17 @@ where
 
 	pub fn is_funded(&self) -> bool {
 		matches!(self.phase, ChannelPhase::Funded(_))
+	}
+
+	pub(super) fn check_unfunded_outbound_v1(&self) -> UnfundedOutboundV1Check {
+		match self.phase {
+			ChannelPhase::Undefined => unreachable!(),
+			ChannelPhase::UnfundedOutboundV1(_) => UnfundedOutboundV1Check::UnfundedOutboundV1,
+			ChannelPhase::Funded(_) => UnfundedOutboundV1Check::Funded,
+			ChannelPhase::UnfundedInboundV1(_) | ChannelPhase::UnfundedV2(_) => {
+				UnfundedOutboundV1Check::OtherUnfunded
+			},
+		}
 	}
 
 	pub fn as_funded(&self) -> Option<&FundedChannel<SP>> {
@@ -14136,7 +14167,38 @@ where
 	/// to be handled like one from processing an interactive-tx message: it aborts the round if
 	/// one was canceled and reports each canceled contribution as failed.
 	pub fn cancel_funding_contributed(&mut self) -> Result<InteractiveTxMsgError, APIError> {
-		self.cancel_funding_contributed_inner(None)
+		let plan = self.plan_cancel_funding(None);
+		if !plan.cancel_queued {
+			if !plan.has_negotiation {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} does not have a pending splice negotiation",
+						self.context.channel_id()
+					),
+				});
+			}
+			if !plan.made_contribution {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} has a pending splice negotiation with no contribution made",
+						self.context.channel_id()
+					),
+				});
+			}
+			if plan.already_signed {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} has pending splice negotiation that was already signed",
+						self.context.channel_id(),
+					),
+				});
+			}
+		}
+		Ok(self.execute_cancel_funding(
+			plan.cancel_queued,
+			plan.cancel_negotiation,
+			plan.already_signed,
+		))
 	}
 
 	/// Cancels any pending funding contribution of ours tagged with `user_splice_id`, leaving
@@ -14144,12 +14206,58 @@ where
 	pub fn cancel_funding_contributed_for(
 		&mut self, user_splice_id: u128,
 	) -> Result<InteractiveTxMsgError, APIError> {
-		self.cancel_funding_contributed_inner(Some(user_splice_id))
+		let plan = self.plan_cancel_funding(Some(user_splice_id));
+		if !plan.cancel_queued {
+			if !plan.cancel_negotiation {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} has no pending splice contribution matching user_splice_id {}",
+						self.context.channel_id(),
+						user_splice_id,
+					),
+				});
+			}
+			if plan.already_signed {
+				return Err(APIError::APIMisuseError {
+					err: format!(
+						"Channel {} has pending splice negotiation that was already signed",
+						self.context.channel_id(),
+					),
+				});
+			}
+		}
+		Ok(self.execute_cancel_funding(
+			plan.cancel_queued,
+			plan.cancel_negotiation,
+			plan.already_signed,
+		))
 	}
 
-	fn cancel_funding_contributed_inner(
-		&mut self, filter_user_splice_id: Option<u128>,
-	) -> Result<InteractiveTxMsgError, APIError> {
+	/// Like [`Self::cancel_funding_contributed_for`], returning a typed outcome distinguishing
+	/// cancellation, an already-signed round, and no matching contribution.
+	///
+	/// Returns [`CancelFundingResult::AlreadySigned`] whenever a matching active round already
+	/// recorded holder witnesses or counterparty `commitment_signed`, even if a same-id RBF bump
+	/// is also queued behind it, so callers never mistake a live signed round for canceled.
+	pub(super) fn cancel_funding_contributed_for_checked(
+		&mut self, user_splice_id: u128,
+	) -> CancelFundingResult {
+		let plan = self.plan_cancel_funding(Some(user_splice_id));
+		// A signed round with the same id remains live even if an RBF bump is queued behind it.
+		if plan.cancel_negotiation && plan.already_signed {
+			return CancelFundingResult::AlreadySigned;
+		}
+		if !plan.cancel_queued && !plan.cancel_negotiation {
+			return CancelFundingResult::NotFound;
+		}
+		CancelFundingResult::Canceled(self.execute_cancel_funding(
+			plan.cancel_queued,
+			plan.cancel_negotiation,
+			false,
+		))
+	}
+
+	fn plan_cancel_funding(&self, filter_user_splice_id: Option<u128>) -> CancelFundingPlan {
 		let matches_filter = |contribution: &FundingContribution| {
 			filter_user_splice_id.map_or(true, |id| contribution.user_splice_id() == Some(id))
 		};
@@ -14204,45 +14312,18 @@ where
 					|| signing_session.has_received_commitment_signed()
 			};
 
-		if !cancel_queued {
-			if let Some(id) = filter_user_splice_id {
-				if !cancel_negotiation {
-					return Err(APIError::APIMisuseError {
-						err: format!(
-							"Channel {} has no pending splice contribution matching user_splice_id {}",
-							self.context.channel_id(),
-							id,
-						),
-					});
-				}
-			} else {
-				if funding_negotiation.is_none() {
-					return Err(APIError::APIMisuseError {
-						err: format!(
-							"Channel {} does not have a pending splice negotiation",
-							self.context.channel_id()
-						),
-					});
-				}
-				if !made_contribution {
-					return Err(APIError::APIMisuseError {
-						err: format!(
-							"Channel {} has a pending splice negotiation with no contribution made",
-							self.context.channel_id()
-						),
-					});
-				}
-			}
-			if already_signed {
-				return Err(APIError::APIMisuseError {
-					err: format!(
-						"Channel {} has pending splice negotiation that was already signed",
-						self.context.channel_id(),
-					),
-				});
-			}
+		CancelFundingPlan {
+			cancel_queued,
+			has_negotiation: funding_negotiation.is_some(),
+			made_contribution,
+			cancel_negotiation,
+			already_signed,
 		}
+	}
 
+	fn execute_cancel_funding(
+		&mut self, cancel_queued: bool, cancel_negotiation: bool, already_signed: bool,
+	) -> InteractiveTxMsgError {
 		let queued_funding_failed = if cancel_queued {
 			let queued_funding_failed = self.abandon_quiescent_action();
 			debug_assert!(queued_funding_failed.is_some());
@@ -14259,11 +14340,11 @@ where
 			debug_assert!(negotiation_funding_failed.is_some());
 			let splice_funding_failed =
 				negotiation_funding_failed.into_iter().chain(queued_funding_failed);
-			return Ok(InteractiveTxMsgError::new(
+			return InteractiveTxMsgError::new(
 				ChannelError::Abort(AbortReason::ManualIntervention),
 				splice_funding_failed,
 			)
-			.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled));
+			.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled);
 		}
 
 		// Only the queued contribution is canceled: either no matching round under negotiation
@@ -14283,8 +14364,8 @@ where
 			// one with a different id, or one our signatures were already sent for.
 			ChannelError::Ignore(str.into())
 		};
-		Ok(InteractiveTxMsgError::new(err, queued_funding_failed)
-			.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled))
+		InteractiveTxMsgError::new(err, queued_funding_failed)
+			.with_negotiation_failure_reason(NegotiationFailureReason::LocallyCanceled)
 	}
 
 	/// Checks during handling splice_init

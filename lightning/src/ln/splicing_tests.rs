@@ -25,8 +25,8 @@ use crate::ln::channel::{
 };
 use crate::ln::channel_state::{SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails};
 use crate::ln::channelmanager::{
-	provided_init_features, PaymentId, RAACommitmentOrder, SpliceContributionError,
-	TrustedChannelFeatures, BREAKDOWN_TIMEOUT,
+	provided_init_features, CancelFundingOutcome, PaymentId, RAACommitmentOrder,
+	SpliceContributionError, TrustedChannelFeatures, BREAKDOWN_TIMEOUT,
 };
 use crate::ln::functional_test_utils::*;
 use crate::ln::funding::{
@@ -20353,4 +20353,251 @@ fn test_peer_closing_signed_while_splice_pending_force_closes() {
 		assert_ne!(tx.input[0].previous_output.txid, prev_funding_txid);
 	}
 	assert!(nodes[1].node.list_channels().is_empty());
+}
+
+#[test]
+fn test_cancel_funding_contributed_for_checked() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let node_id_2 = nodes[2].node.get_our_node_id();
+	let missing_chan_id = ChannelId([0x99; 32]);
+
+	assert!(matches!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&missing_chan_id, &node_id_2, 1),
+		Err(APIError::ChannelUnavailable { .. })
+	));
+	let unfunded_chan = nodes[0].node.create_channel(node_id_1, 100_000, 0, 1, None, None).unwrap();
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	assert!(matches!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&missing_chan_id, &node_id_1, 1),
+		Err(APIError::ChannelUnavailable { .. })
+	));
+	assert!(matches!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&unfunded_chan, &node_id_1, 1),
+		Err(APIError::ChannelUnavailable { .. })
+	));
+	nodes[0]
+		.node
+		.force_close_broadcasting_latest_txn(&unfunded_chan, &node_id_1, "cleanup".to_owned())
+		.unwrap();
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let (_, _, channel_id_b, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	let added_value = Amount::from_sat(50_000);
+	provide_utxo_reserves(&nodes[..2], 8, added_value);
+
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, 1),
+		Ok(CancelFundingOutcome::NotFound),
+	);
+
+	let queued = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let queued_id = queued.user_splice_id().unwrap();
+	let _stfu_q = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, queued_id + 1),
+		Ok(CancelFundingOutcome::NotFound),
+	);
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, queued_id),
+		Ok(CancelFundingOutcome::Canceled),
+	);
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		queued,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[0].node.peer_disconnected(node_id_1);
+	nodes[1].node.peer_disconnected(node_id_0);
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+
+	let contrib_1 = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let id_1 = contrib_1.user_splice_id().unwrap();
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let _splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, id_1 + 1),
+		Ok(CancelFundingOutcome::NotFound),
+	);
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, id_1),
+		Ok(CancelFundingOutcome::Canceled),
+	);
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		contrib_1,
+		NegotiationFailureReason::LocallyCanceled,
+	);
+	let tx_abort_0 = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	nodes[1].node.handle_tx_abort(node_id_0, &tx_abort_0);
+	let tx_abort_1 = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
+	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort_1);
+
+	let contrib_2 = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id, added_value);
+	let id_2 = contrib_2.user_splice_id().unwrap();
+	let new_funding_script_2 = complete_splice_handshake(&nodes[0], &nodes[1]);
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		contrib_2,
+		new_funding_script_2,
+	);
+	let unsigned_tx_2 = match get_event!(&nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	let commit_sig_1_a = get_htlc_update_msgs(&nodes[1], &node_id_0).commitment_signed;
+	let signed_tx_2 = nodes[0].wallet_source.sign_tx(unsigned_tx_2).unwrap();
+	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, signed_tx_2).unwrap();
+	let commit_sig_0_a = get_htlc_update_msgs(&nodes[0], &node_id_1).commitment_signed;
+
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_1, id_2),
+		Ok(CancelFundingOutcome::AlreadySigned),
+	);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// Finish splice 2 cleanly so we can run Case B on the same channel.
+	nodes[0].node.handle_commitment_signed(node_id_1, &commit_sig_1_a[0]);
+	check_added_monitors(&nodes[0], 1);
+	nodes[1].node.handle_commitment_signed(node_id_0, &commit_sig_0_a[0]);
+	check_added_monitors(&nodes[1], 1);
+	let tx_sigs_1_a = get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	nodes[0].node.handle_tx_signatures(node_id_1, &tx_sigs_1_a);
+	let tx_sigs_0_a = get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
+	nodes[1].node.handle_tx_signatures(node_id_0, &tx_sigs_0_a);
+	expect_splice_negotiated_event(&nodes[0], &node_id_1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	let _ = nodes[0].tx_broadcaster.txn_broadcast();
+	let _ = nodes[1].tx_broadcaster.txn_broadcast();
+
+	let contrib_3 = do_initiate_splice_in(&nodes[0], &nodes[1], channel_id_b, added_value);
+	let id_3 = contrib_3.user_splice_id().unwrap();
+	let new_funding_script_3 = complete_splice_handshake(&nodes[0], &nodes[1]);
+	complete_interactive_funding_negotiation(
+		&nodes[0],
+		&nodes[1],
+		channel_id_b,
+		contrib_3,
+		new_funding_script_3,
+	);
+	let _unsigned_tx_3 = match get_event!(&nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	let _commit_sig_1_b = get_htlc_update_msgs(&nodes[1], &node_id_0).commitment_signed;
+	let saved_session = {
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, channel_id_b)
+				.as_funded_mut()
+				.unwrap();
+		let signing_session = chan.context.interactive_tx_signing_session.as_mut().unwrap();
+		let saved = signing_session.clone();
+		signing_session.received_commitment_signed();
+		assert!(!signing_session.has_holder_witnesses());
+		assert!(signing_session.has_received_commitment_signed());
+		saved
+	};
+
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id_b, &node_id_1, id_3),
+		Ok(CancelFundingOutcome::AlreadySigned),
+	);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// Restoring the unsigned session keeps ChannelManager and ChannelMonitor aligned on Node::drop.
+	{
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, channel_id_b)
+				.as_funded_mut()
+				.unwrap();
+		chan.context.interactive_tx_signing_session = Some(saved_session);
+	}
+	assert_eq!(
+		nodes[0].node.cancel_funding_contributed_for_checked(&channel_id_b, &node_id_1, id_3),
+		Ok(CancelFundingOutcome::Canceled),
+	);
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+}
+
+#[test]
+fn test_cancel_funding_contributed_for_checked_signed_round_with_queued_same_id_bump() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let CarriedContributionRbf {
+		contribution_0,
+		carried_contribution,
+		queued_bump,
+		new_funding_script,
+		tx_ack_rbf,
+		..
+	} = carry_contribution_into_counterparty_rbf_with_queued_bump(&nodes, channel_id);
+	let splice_id = queued_bump.user_splice_id().expect("inherited from prior contribution");
+	assert_eq!(carried_contribution.user_splice_id(), Some(splice_id));
+
+	complete_interactive_funding_negotiation_for_both(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		contribution_0,
+		Some(carried_contribution),
+		tx_ack_rbf.funding_output_contribution.unwrap(),
+		new_funding_script,
+	);
+	let unsigned_tx_1 = match get_event!(&nodes[1], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	let _ = get_event!(&nodes[0], Event::FundingTransactionReadyForSigning);
+	let _ = nodes[0].node.get_and_clear_pending_msg_events();
+	let signed_tx_1 = nodes[1].wallet_source.sign_tx(unsigned_tx_1).unwrap();
+	nodes[1].node.funding_transaction_signed(&channel_id, &node_id_0, signed_tx_1).unwrap();
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+
+	assert_eq!(
+		nodes[1].node.cancel_funding_contributed_for_checked(&channel_id, &node_id_0, splice_id),
+		Ok(CancelFundingOutcome::AlreadySigned),
+	);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 }

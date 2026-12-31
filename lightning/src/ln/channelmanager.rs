@@ -59,11 +59,11 @@ use crate::ln::chan_utils::selected_commitment_sat_per_1000_weight;
 use crate::ln::channel::QuiescentAction;
 use crate::ln::channel::QuiescentError;
 use crate::ln::channel::{
-	self, hold_time_since, Channel, ChannelError, ChannelUpdateStatus, DisconnectResult,
-	FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError, OutboundHop,
-	OutboundV1Channel, PendingV2Channel, QueuedForwardHTLC, ReconnectionMsg, ShutdownResult,
-	SpliceFundingFailed, SpliceFundingPromotion, SpliceRbfAbort, StfuResponse,
-	UpdateFulfillCommitFetch, WithChannelContext,
+	self, hold_time_since, CancelFundingResult, Channel, ChannelError, ChannelUpdateStatus,
+	DisconnectResult, FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError,
+	OutboundHop, OutboundV1Channel, PendingV2Channel, QueuedForwardHTLC, ReconnectionMsg,
+	ShutdownResult, SpliceFundingFailed, SpliceFundingPromotion, SpliceRbfAbort, StfuResponse,
+	UnfundedOutboundV1Check, UpdateFulfillCommitFetch, WithChannelContext,
 };
 use crate::ln::channel_state::ChannelDetails;
 use crate::ln::funding::{FundingContribution, FundingTemplate};
@@ -197,6 +197,27 @@ use core::{cmp, mem};
 // to either fail-backwards or fulfill the HTLC backwards along the relevant path).
 // Alternatively, we can fill an outbound HTLC with a HTLCSource::OutboundRoute indicating this is
 // our payment, which we can use to decode errors or inform the user that the payment was sent.
+
+/// Outcome of [`ChannelManager::close_unfunded_outbound_v1_channel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfundedCloseOutcome {
+	/// Channel was still unfunded outbound v1 and has been closed with no on-chain transaction.
+	Closed,
+	/// Channel is already funded; left untouched.
+	AlreadyFunded,
+}
+
+/// Outcome of [`ChannelManager::cancel_funding_contributed_for_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelFundingOutcome {
+	/// Matching queued contribution or unsigned negotiation round was canceled.
+	Canceled,
+	/// Cannot cancel because holder witnesses or counterparty `commitment_signed` were already
+	/// recorded for the round.
+	AlreadySigned,
+	/// No matching contribution or active round exists for `user_splice_id`.
+	NotFound,
+}
 
 /// Information about where a received HTLC('s onion) has indicated the HTLC should go.
 #[derive(Clone)] // See FundedChannel::revoke_and_ack for why, tl;dr: Rust bug
@@ -5037,6 +5058,93 @@ impl<
 		self.force_close_sending_error(channel_id, counterparty_node_id, error_message)
 	}
 
+	/// Atomically closes `channel_id` only if it is still an unfunded outbound v1 channel.
+	///
+	/// Under a single per-peer lock, checks whether the channel is still in the unfunded outbound
+	/// v1 phase:
+	/// - If so, closes it with no on-chain transaction and returns `Ok(UnfundedCloseOutcome::Closed)`.
+	/// - If it has already transitioned to funded, leaves it untouched and returns
+	///   `Ok(UnfundedCloseOutcome::AlreadyFunded)`.
+	/// - If it is an inbound v1 channel, an inbound channel request, or an unfunded v2 channel,
+	///   leaves it untouched and returns `Err(APIError::APIMisuseError)`.
+	/// - If the peer or channel is unknown, returns `Err(APIError::ChannelUnavailable)`.
+	pub fn close_unfunded_outbound_v1_channel(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, reason: String,
+	) -> Result<UnfundedCloseOutcome, APIError> {
+		let mut result = Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
+		PersistenceNotifierGuard::optionally_notify(self, || {
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex = match per_peer_state
+				.get(counterparty_node_id)
+				.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))
+			{
+				Ok(p) => p,
+				Err(e) => {
+					result = Err(e);
+					return NotifyOption::SkipPersistNoEvents;
+				},
+			};
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			let peer_state = &mut *peer_state_lock;
+
+			match peer_state.channel_by_id.entry(*channel_id) {
+				hash_map::Entry::Occupied(entry) => match entry.get().check_unfunded_outbound_v1() {
+					UnfundedOutboundV1Check::UnfundedOutboundV1 => {
+						let mut chan = entry.remove();
+						let logger = WithContext::from(
+							&self.logger,
+							Some(*counterparty_node_id),
+							Some(*channel_id),
+							None,
+						);
+						log_error!(logger, "Closing unfunded outbound v1 channel");
+						let closure_reason = ClosureReason::HolderForceClosed {
+							broadcasted_latest_txn: Some(false),
+							message: reason.clone(),
+						};
+						let err = ChannelError::Close((reason, closure_reason));
+						let (_, e) = self.locked_handle_unfunded_close(err, &mut chan);
+						mem::drop(peer_state_lock);
+						mem::drop(per_peer_state);
+						let _ = self.handle_error(Err::<(), _>(e), *counterparty_node_id);
+						result = Ok(UnfundedCloseOutcome::Closed);
+						NotifyOption::DoPersist
+					},
+					UnfundedOutboundV1Check::Funded => {
+						result = Ok(UnfundedCloseOutcome::AlreadyFunded);
+						NotifyOption::SkipPersistNoEvents
+					},
+					UnfundedOutboundV1Check::OtherUnfunded => {
+						result = Err(APIError::APIMisuseError {
+							err: format!(
+								"Channel {} is not an unfunded outbound v1 channel",
+								channel_id
+							),
+						});
+						NotifyOption::SkipPersistNoEvents
+					},
+				},
+				hash_map::Entry::Vacant(_) => {
+					if peer_state.inbound_channel_request_by_id.contains_key(channel_id) {
+						result = Err(APIError::APIMisuseError {
+							err: format!(
+								"Channel {} is an inbound channel request, not an unfunded outbound v1 channel",
+								channel_id
+							),
+						});
+					} else {
+						result = Err(APIError::no_such_channel_for_peer(
+							channel_id,
+							counterparty_node_id,
+						));
+					}
+					NotifyOption::SkipPersistNoEvents
+				},
+			}
+		});
+		result
+	}
+
 	/// Force close all channels, immediately broadcasting the latest local commitment transaction
 	/// for each to the chain and rejecting new HTLCs on each.
 	///
@@ -5437,11 +5545,56 @@ impl<
 		)
 	}
 
+	/// Like [`Self::cancel_funding_contributed_for`], returning a typed [`CancelFundingOutcome`]
+	/// instead of collapsing already-signed and not-found cases into `APIError::APIMisuseError`.
+	///
+	/// Returns `Ok(CancelFundingOutcome::AlreadySigned)` whenever a matching active round already
+	/// recorded holder witnesses or counterparty `commitment_signed`, even if a same-id RBF bump
+	/// is also queued behind it. Returns `Err(APIError::ChannelUnavailable)` if the peer or
+	/// channel is unknown or unfunded.
+	pub fn cancel_funding_contributed_for_checked(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, user_splice_id: u128,
+	) -> Result<CancelFundingOutcome, APIError> {
+		self.with_funded_channel_cancel(
+			channel_id,
+			counterparty_node_id,
+			|channel| {
+				Ok(match channel.cancel_funding_contributed_for_checked(user_splice_id) {
+					CancelFundingResult::Canceled(err) => Ok(err),
+					CancelFundingResult::AlreadySigned => Err(CancelFundingOutcome::AlreadySigned),
+					CancelFundingResult::NotFound => Err(CancelFundingOutcome::NotFound),
+				})
+			},
+			|| CancelFundingOutcome::Canceled,
+		)
+	}
+
 	fn cancel_funding_contributed_inner(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
 		filter_user_splice_id: Option<u128>,
 	) -> Result<(), APIError> {
-		let mut result = Ok(());
+		self.with_funded_channel_cancel(
+			channel_id,
+			counterparty_node_id,
+			|channel| {
+				match filter_user_splice_id {
+					Some(id) => channel.cancel_funding_contributed_for(id),
+					None => channel.cancel_funding_contributed(),
+				}
+				.map(Ok)
+			},
+			|| (),
+		)
+	}
+
+	fn with_funded_channel_cancel<O>(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		cancel: impl FnOnce(
+			&mut FundedChannel<SP>,
+		) -> Result<Result<InteractiveTxMsgError, O>, APIError>,
+		on_canceled: impl FnOnce() -> O,
+	) -> Result<O, APIError> {
+		let mut result = Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
 		PersistenceNotifierGuard::manually_notify(self, || {
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex = match per_peer_state
@@ -5460,28 +5613,29 @@ impl<
 			match peer_state.channel_by_id.entry(*channel_id) {
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(channel) = chan_entry.get_mut().as_funded_mut() {
-						let err = match match filter_user_splice_id {
-							Some(id) => channel.cancel_funding_contributed_for(id),
-							None => channel.cancel_funding_contributed(),
-						} {
-							Ok(v) => v,
+						match cancel(channel) {
+							Ok(Ok(err)) => {
+								let user_channel_id = channel.context().get_user_id();
+								mem::drop(peer_state_lock);
+								mem::drop(per_peer_state);
+
+								let err = self.handle_interactive_tx_msg_err(
+									err,
+									*channel_id,
+									counterparty_node_id,
+									user_channel_id,
+								);
+								let _ = self.handle_error(Err::<(), _>(err), *counterparty_node_id);
+								self.event_persist_notifier.notify();
+								result = Ok(on_canceled());
+							},
+							Ok(Err(outcome)) => {
+								result = Ok(outcome);
+							},
 							Err(e) => {
 								result = Err(e);
-								return;
 							},
-						};
-						let user_channel_id = channel.context().get_user_id();
-						mem::drop(peer_state_lock);
-						mem::drop(per_peer_state);
-
-						let err = self.handle_interactive_tx_msg_err(
-							err,
-							*channel_id,
-							counterparty_node_id,
-							user_channel_id,
-						);
-						let _ = self.handle_error(Err::<(), _>(err), *counterparty_node_id);
-						self.event_persist_notifier.notify();
+						}
 					} else {
 						result = Err(APIError::ChannelUnavailable {
 							err: format!(
@@ -5489,13 +5643,11 @@ impl<
 								channel_id
 							),
 						});
-						return;
 					}
 				},
 				hash_map::Entry::Vacant(_) => {
 					result =
 						Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
-					return;
 				},
 			}
 		});

@@ -36,7 +36,7 @@ use crate::persist::{
 	LIQUIDITY_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, LSPS2_SERVICE_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use crate::prelude::hash_map::Entry;
-use crate::prelude::{new_hash_map, HashMap};
+use crate::prelude::{new_hash_map, new_hash_set, HashMap, HashSet};
 use crate::sync::{Arc, Mutex, MutexGuard, RwLock};
 use crate::utils::async_poll::dummy_waker;
 
@@ -1271,6 +1271,39 @@ impl OutboundJITChannel {
 	}
 }
 
+/// Reason for rejecting a pending [`LSPS2ServiceEvent::BuyRequest`] via
+/// [`LSPS2ServiceHandler::reject_buy_request`].
+///
+/// [`LSPS2ServiceEvent::BuyRequest`]: crate::lsps2::event::LSPS2ServiceEvent::BuyRequest
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LSPS2BuyRejectionReason {
+	/// bLIP-50 `client_rejected_error` (code `1`). Valid for fixed and variable-amount buys.
+	ClientRejected {
+		/// Human-readable description of the rejection.
+		message: String,
+	},
+	/// bLIP-52 `payment_size_too_small` (code `202`). Valid only when `payment_size_msat.is_some()`.
+	PaymentSizeTooSmall {
+		/// Human-readable description of the rejection.
+		message: String,
+	},
+	/// bLIP-52 `payment_size_too_large` (code `203`). Valid only when `payment_size_msat.is_some()`.
+	PaymentSizeTooLarge {
+		/// Human-readable description of the rejection.
+		message: String,
+	},
+}
+
+/// Snapshot of live paid buy `user_channel_id`s across all peers (atomic per peer), as returned by
+/// [`LSPS2ServiceHandler::live_paid_buy_ids`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LSPS2LivePaidBuyIds {
+	/// Buys in `PendingChannelOpen` holding a complete pending payment (`awaiting_channel`).
+	pub awaiting_channel: HashSet<u128>,
+	/// Buys in `PendingSplice { negotiated: false }`.
+	pub unnegotiated_splices: HashSet<u128>,
+}
+
 /// A buy whose [`LSPS2ServiceEvent::OpenChannel`] event was emitted but which does not yet have a
 /// channel, and which holds a payment to forward once it has, as returned by
 /// [`LSPS2ServiceHandler::buys_awaiting_channel`].
@@ -1763,6 +1796,77 @@ where
 							"No pending get_info request for request_id: {:?}",
 							request_id
 						),
+					}),
+				}
+			},
+			None => Err(APIError::APIMisuseError {
+				err: format!("No state for the counterparty exists: {}", counterparty_node_id),
+			}),
+		}
+	}
+
+	/// Used by LSP to reject a client's pending buy request with a bLIP-50/bLIP-52 error response.
+	///
+	/// Should be called in response to receiving a [`LSPS2ServiceEvent::BuyRequest`] event.
+	///
+	/// Returns [`APIError::APIMisuseError`] without removing the pending request if `reason` is
+	/// [`LSPS2BuyRejectionReason::PaymentSizeTooSmall`] or
+	/// [`LSPS2BuyRejectionReason::PaymentSizeTooLarge`] for a variable-amount buy
+	/// (`payment_size_msat.is_none()`), or if no matching pending buy request exists.
+	///
+	/// [`LSPS2ServiceEvent::BuyRequest`]: crate::lsps2::event::LSPS2ServiceEvent::BuyRequest
+	pub fn reject_buy_request(
+		&self, counterparty_node_id: &PublicKey, request_id: LSPSRequestId,
+		reason: LSPS2BuyRejectionReason,
+	) -> Result<(), APIError> {
+		let mut message_queue_notifier = self.pending_messages.notifier();
+
+		let outer_state_lock = self.per_peer_state.read().unwrap();
+
+		match outer_state_lock.get(counterparty_node_id) {
+			Some(inner_state_lock) => {
+				let mut peer_state_lock = inner_state_lock.lock().unwrap();
+
+				match peer_state_lock.pending_requests.get(&request_id) {
+					Some(LSPS2Request::Buy(buy_request)) => {
+						let (code, message) = match reason {
+							LSPS2BuyRejectionReason::ClientRejected { message } => {
+								(LSPS0_CLIENT_REJECTED_ERROR_CODE, message)
+							},
+							LSPS2BuyRejectionReason::PaymentSizeTooSmall { message } => {
+								if buy_request.payment_size_msat.is_none() {
+									return Err(APIError::APIMisuseError {
+										err: "payment_size_too_small (202) is only valid when payment_size_msat is specified"
+											.to_string(),
+									});
+								}
+								(LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_SMALL_ERROR_CODE, message)
+							},
+							LSPS2BuyRejectionReason::PaymentSizeTooLarge { message } => {
+								if buy_request.payment_size_msat.is_none() {
+									return Err(APIError::APIMisuseError {
+										err: "payment_size_too_large (203) is only valid when payment_size_msat is specified"
+											.to_string(),
+									});
+								}
+								(LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_LARGE_ERROR_CODE, message)
+							},
+						};
+
+						let removed = self.remove_pending_request(&mut peer_state_lock, &request_id);
+						debug_assert!(matches!(removed, Some(LSPS2Request::Buy(_))));
+
+						let response = LSPS2Response::BuyError(LSPSResponseError {
+							code,
+							message,
+							data: None,
+						});
+						let msg = LSPS2Message::Response(request_id, response).into();
+						message_queue_notifier.enqueue(counterparty_node_id, msg);
+						Ok(())
+					},
+					_ => Err(APIError::APIMisuseError {
+						err: format!("No pending buy request for request_id: {:?}", request_id),
 					}),
 				}
 			},
@@ -2850,6 +2954,42 @@ where
 				})
 			})
 			.collect()
+	}
+
+	/// Reads `PendingChannelOpen` (holding a complete pending payment) and unnegotiated
+	/// `PendingSplice` states under one per-peer lock so concurrent `splice_initiated` or
+	/// `splice_abandoned` transitions cannot drop a buy between two separate lock acquisitions.
+	pub fn live_paid_buy_ids(&self) -> LSPS2LivePaidBuyIds {
+		let channel_manager = self.channel_manager.get_cm();
+		let outer_state_lock = self.per_peer_state.read().unwrap();
+		let mut awaiting_channel = new_hash_set();
+		let mut unnegotiated_splices = new_hash_set();
+		for inner_state_lock in outer_state_lock.values() {
+			let peer_state = inner_state_lock.lock().unwrap();
+			for (&intercept_scid, entry) in &peer_state.outbound_channels_by_intercept_scid {
+				match entry.state {
+					OutboundJITChannelState::PendingChannelOpen { .. } => {
+						if entry
+							.awaiting_channel(intercept_scid, |id| {
+								channel_manager.is_intercepted_htlc_pending(id)
+							})
+							.is_some()
+						{
+							awaiting_channel.insert(entry.user_channel_id);
+						}
+					},
+					OutboundJITChannelState::PendingSplice { negotiated: false, .. } => {
+						unnegotiated_splices.insert(entry.user_channel_id);
+					},
+					OutboundJITChannelState::PendingInitialPayment { .. }
+					| OutboundJITChannelState::PendingSplice { negotiated: true, .. }
+					| OutboundJITChannelState::PendingPaymentForward { .. }
+					| OutboundJITChannelState::PendingPayment { .. }
+					| OutboundJITChannelState::PaymentForwarded { .. } => {},
+				}
+			}
+		}
+		LSPS2LivePaidBuyIds { awaiting_channel, unnegotiated_splices }
 	}
 
 	/// Returns the counterparty whose buy with `intercept_scid` awaits a channel, i.e. is listed
@@ -4088,6 +4228,16 @@ where
 		self.inner.invalid_token_provided(counterparty_node_id, request_id)
 	}
 
+	/// Used by LSP to reject a client's pending buy request with a bLIP-50/bLIP-52 error response.
+	///
+	/// Wraps [`LSPS2ServiceHandler::reject_buy_request`].
+	pub fn reject_buy_request(
+		&self, counterparty_node_id: &PublicKey, request_id: LSPSRequestId,
+		reason: LSPS2BuyRejectionReason,
+	) -> Result<(), APIError> {
+		self.inner.reject_buy_request(counterparty_node_id, request_id, reason)
+	}
+
 	/// Used by LSP to provide fee parameters to a client requesting a JIT Channel.
 	///
 	/// Wraps [`LSPS2ServiceHandler::opening_fee_params_generated`].
@@ -4337,6 +4487,11 @@ where
 		&self, counterparty_node_id: &PublicKey,
 	) -> Vec<BuyAwaitingChannel> {
 		self.inner.buys_awaiting_channel(counterparty_node_id)
+	}
+
+	/// Wraps [`LSPS2ServiceHandler::live_paid_buy_ids`].
+	pub fn live_paid_buy_ids(&self) -> LSPS2LivePaidBuyIds {
+		self.inner.live_paid_buy_ids()
 	}
 
 	/// Returns the counterparty whose buy with `intercept_scid` awaits a channel.
@@ -8867,5 +9022,405 @@ mod tests {
 		// Once claimed, part 1 is no longer awaited, and an HTLC nobody records falls back to the
 		// buy from before HTLCs were recorded.
 		assert_eq!(matched(&peer_state, 1), Some(FeePaymentMatch::Current(legacy_intercept_scid)));
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn test_reject_buy_request_codes_wire_format_and_variable_amount_guard() {
+		use alloc::collections::VecDeque;
+		use lightning::ln::functional_test_utils::*;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let client_node_id = nodes[1].node.get_our_node_id();
+		let unknown_node_id = nodes[0].node.get_our_node_id();
+		let promise_secret = [77; 32];
+		let valid_until = LSPSDateTime::from_str("2099-01-01T00:00:00Z").unwrap();
+		let opening_fee_params = LSPS2RawOpeningFeeParams {
+			min_fee_msat: 100_000,
+			proportional: 10_000,
+			valid_until,
+			min_lifetime: 1000,
+			max_client_to_self_delay: 144,
+			min_payment_size_msat: 1_000_000,
+			max_payment_size_msat: 100_000_000,
+		}
+		.into_opening_fee_params(&promise_secret, &client_node_id);
+
+		let notifier = Arc::new(Notifier::new());
+		let pending_messages = Arc::new(MessageQueue::new(Arc::clone(&notifier)));
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let pending_events =
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), Arc::clone(&notifier)));
+		let handler = LSPS2ServiceHandler::new(
+			new_hash_map(),
+			Arc::clone(&pending_messages),
+			pending_events,
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret },
+		)
+		.unwrap();
+		let sync_handler = LSPS2ServiceHandlerSync::from_inner(&handler);
+
+		let enqueue_buy = |req_id: &str, payment_size_msat: Option<u64>| {
+			let msg = LSPS2Message::Request(
+				LSPSRequestId(req_id.to_string()),
+				LSPS2Request::Buy(LSPS2BuyRequest {
+					opening_fee_params: opening_fee_params.clone(),
+					payment_size_msat,
+				}),
+			);
+			handler.handle_message(msg, &client_node_id).unwrap();
+		};
+		let pop_one_msg = || {
+			let mut msgs = pending_messages.get_and_clear_pending_msgs();
+			assert_eq!(msgs.len(), 1);
+			msgs.remove(0)
+		};
+
+		for (req_id, reason, expected_code, expected_msg) in [
+			(
+				"buy-1",
+				LSPS2BuyRejectionReason::ClientRejected {
+					message: "no confirmed coins".to_string(),
+				},
+				LSPS0_CLIENT_REJECTED_ERROR_CODE,
+				"no confirmed coins",
+			),
+			(
+				"buy-202",
+				LSPS2BuyRejectionReason::PaymentSizeTooSmall { message: "too small".to_string() },
+				LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_SMALL_ERROR_CODE,
+				"too small",
+			),
+			(
+				"buy-203",
+				LSPS2BuyRejectionReason::PaymentSizeTooLarge { message: "too large".to_string() },
+				LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_LARGE_ERROR_CODE,
+				"too large",
+			),
+		] {
+			enqueue_buy(req_id, Some(10_000_000));
+			sync_handler
+				.reject_buy_request(&client_node_id, LSPSRequestId(req_id.to_string()), reason)
+				.unwrap();
+
+			let (peer, msg) = pop_one_msg();
+			assert_eq!(peer, client_node_id);
+			let wire = serde_json::to_string(&msg).unwrap();
+			assert!(!wire.contains("\"data\""), "wire JSON must omit null data: {}", wire);
+			match msg {
+				LSPSMessage::LSPS2(LSPS2Message::Response(
+					id,
+					LSPS2Response::BuyError(LSPSResponseError { code, message, data }),
+				)) => {
+					assert_eq!(id, LSPSRequestId(req_id.to_string()));
+					assert_eq!(code, expected_code);
+					assert_eq!(message, expected_msg);
+					assert_eq!(data, None);
+				},
+				other => panic!("expected LSPS2 BuyError, got {:?}", other),
+			}
+
+			assert!(matches!(
+				sync_handler.reject_buy_request(
+					&client_node_id,
+					LSPSRequestId(req_id.to_string()),
+					LSPS2BuyRejectionReason::ClientRejected { message: "again".to_string() },
+				),
+				Err(APIError::APIMisuseError { .. })
+			));
+		}
+
+		enqueue_buy("buy-var", None);
+		for disallowed in [
+			LSPS2BuyRejectionReason::PaymentSizeTooSmall { message: "small".to_string() },
+			LSPS2BuyRejectionReason::PaymentSizeTooLarge { message: "large".to_string() },
+		] {
+			assert!(matches!(
+				handler.reject_buy_request(
+					&client_node_id,
+					LSPSRequestId("buy-var".to_string()),
+					disallowed,
+				),
+				Err(APIError::APIMisuseError { .. })
+			));
+			assert!(pending_messages.get_and_clear_pending_msgs().is_empty());
+		}
+		handler
+			.reject_buy_request(
+				&client_node_id,
+				LSPSRequestId("buy-var".to_string()),
+				LSPS2BuyRejectionReason::ClientRejected { message: "pool busy".to_string() },
+			)
+			.unwrap();
+		let (_, var_msg) = pop_one_msg();
+		let var_wire = serde_json::to_string(&var_msg).unwrap();
+		assert!(!var_wire.contains("\"data\""), "wire JSON must omit null data: {}", var_wire);
+		assert!(matches!(
+			var_msg,
+			LSPSMessage::LSPS2(LSPS2Message::Response(
+				_,
+				LSPS2Response::BuyError(LSPSResponseError {
+					code: LSPS0_CLIENT_REJECTED_ERROR_CODE,
+					data: None,
+					..
+				}),
+			))
+		));
+
+		handler
+			.handle_message(
+				LSPS2Message::Request(
+					LSPSRequestId("get-info-1".to_string()),
+					LSPS2Request::GetInfo(LSPS2GetInfoRequest { token: None }),
+				),
+				&client_node_id,
+			)
+			.unwrap();
+		assert!(matches!(
+			handler.reject_buy_request(
+				&client_node_id,
+				LSPSRequestId("get-info-1".to_string()),
+				LSPS2BuyRejectionReason::ClientRejected { message: "wrong kind".to_string() },
+			),
+			Err(APIError::APIMisuseError { .. })
+		));
+		handler
+			.invalid_token_provided(&client_node_id, LSPSRequestId("get-info-1".to_string()))
+			.unwrap();
+		let _ = pop_one_msg();
+
+		assert!(matches!(
+			handler.reject_buy_request(
+				&unknown_node_id,
+				LSPSRequestId("missing".to_string()),
+				LSPS2BuyRejectionReason::ClientRejected { message: "unknown".to_string() },
+			),
+			Err(APIError::APIMisuseError { .. })
+		));
+		#[cfg(debug_assertions)]
+		handler.verify_pending_request_counter();
+	}
+
+	#[cfg(all(feature = "std", feature = "time"))]
+	#[test]
+	fn test_live_paid_buy_ids_atomic_across_splice_transitions() {
+		use alloc::collections::VecDeque;
+		use lightning::events::Event;
+		use lightning::ln::channelmanager::PaymentId;
+		use lightning::ln::functional_test_utils::*;
+		use lightning::ln::msgs::{BaseMessageHandler, ChannelMessageHandler};
+		use lightning::ln::outbound_payment::RecipientOnionFields;
+		use lightning::routing::gossip::RoutingFees;
+		use lightning::routing::router::{
+			PaymentParameters, RouteHint, RouteHintHop, RouteParameters,
+		};
+		use lightning::util::config::HTLCInterceptionFlags;
+		use lightning::util::persist::KVStoreSyncWrapper;
+		use lightning::util::test_utils::TestStore;
+		use lightning::util::wakers::Notifier;
+
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut service_cfg = test_default_channel_config();
+		service_cfg.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+		let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[Some(service_cfg), None, None]);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+		let service_node_id = nodes[0].node.get_our_node_id();
+		let client_node_id = nodes[1].node.get_our_node_id();
+		let payer_node_id = nodes[2].node.get_our_node_id();
+
+		create_announced_chan_between_nodes_with_value(&nodes, 2, 0, 1_000_000, 0);
+		let (_, _, chan_id, _) =
+			create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 100_000_000);
+		let height_diff = nodes[0].best_block_info().1 - nodes[2].best_block_info().1;
+		if height_diff > 0 {
+			connect_blocks(&nodes[2], height_diff);
+		}
+
+		let valid_until = LSPSDateTime::from_str("2099-01-01T00:00:00Z").unwrap();
+		let params = LSPS2OpeningFeeParams {
+			min_fee_msat: 100_000,
+			proportional: 10_000,
+			valid_until,
+			min_lifetime: 1000,
+			max_client_to_self_delay: 144,
+			min_payment_size_msat: 1_000_000,
+			max_payment_size_msat: 100_000_000,
+			promise: "promise".to_string(),
+		};
+
+		let scid_1 = nodes[0].node.get_intercept_scid();
+		let scid_2 = nodes[0].node.get_intercept_scid();
+		let mut peer_state = PeerState::new();
+		peer_state.insert_outbound_channel(
+			scid_1,
+			OutboundJITChannel::new(Some(10_000_000), params.clone(), 201, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(201, scid_1);
+		peer_state.insert_outbound_channel(
+			scid_2,
+			OutboundJITChannel::new(Some(10_000_000), params, 202, false),
+		);
+		peer_state.intercept_scid_by_user_channel_id.insert(202, scid_2);
+
+		let mut per_peer_state = new_hash_map();
+		per_peer_state.insert(client_node_id, Mutex::new(peer_state));
+		let notifier = Arc::new(Notifier::new());
+		let kv_store = Arc::new(KVStoreSyncWrapper(Arc::new(TestStore::new(false))));
+		let handler = LSPS2ServiceHandler::new(
+			per_peer_state,
+			Arc::new(MessageQueue::new(Arc::clone(&notifier))),
+			Arc::new(EventQueue::new(VecDeque::new(), Arc::clone(&kv_store), notifier)),
+			nodes[0].node,
+			kv_store,
+			nodes[0].tx_broadcaster,
+			LSPS2ServiceConfig { promise_secret: [55; 32] },
+		)
+		.unwrap();
+		let sync_handler = LSPS2ServiceHandlerSync::from_inner(&handler);
+
+		let send_to_intercept = |scid: u64, amount_msat: u64| {
+			let (payment_hash, payment_secret, _) = nodes[1]
+				.node
+				.create_inbound_payment(Some(amount_msat), 7200, Some(TEST_FINAL_CLTV as u16), None)
+				.unwrap();
+			let route_hint = RouteHint(vec![RouteHintHop {
+				src_node_id: service_node_id,
+				short_channel_id: scid,
+				fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+				cltv_expiry_delta: 144,
+				htlc_minimum_msat: None,
+				htlc_maximum_msat: None,
+			}]);
+			let payment_params = PaymentParameters::from_node_id(client_node_id, TEST_FINAL_CLTV)
+				.with_route_hints(vec![route_hint])
+				.unwrap()
+				.with_bolt11_features(nodes[1].node.bolt11_invoice_features())
+				.unwrap();
+			let route_params = RouteParameters::from_payment_params_and_value(
+				payment_params,
+				amount_msat,
+			);
+			let route = get_route(&nodes[2], &route_params).unwrap();
+			nodes[2]
+				.node
+				.send_payment_with_route(
+					route,
+					payment_hash,
+					RecipientOnionFields::secret_only(payment_secret, amount_msat),
+					PaymentId(payment_hash.0),
+				)
+				.unwrap();
+			check_added_monitors(&nodes[2], 1);
+			let ev = SendEvent::from_node(&nodes[2]);
+			nodes[0].node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+			do_commitment_signed_dance(&nodes[0], &nodes[2], &ev.commitment_msg, false, true);
+			nodes[0].node.process_pending_htlc_forwards();
+			match nodes[0].node.get_and_clear_pending_events().remove(0) {
+				Event::HTLCIntercepted {
+					intercept_id,
+					expected_outbound_amount_msat,
+					inbound_amount_msat,
+					..
+				} => (intercept_id, payment_hash, expected_outbound_amount_msat, inbound_amount_msat),
+				other => panic!("expected HTLCIntercepted, got {:?}", other),
+			}
+		};
+
+		let (id1, hash1, out1, in1) = send_to_intercept(scid_1, 10_000_000);
+		let (id2, hash2, out2, in2) = send_to_intercept(scid_2, 10_000_000);
+		sync_handler.htlc_intercepted(scid_1, id1, out1, hash1, in1).unwrap();
+		sync_handler.htlc_intercepted(scid_2, id2, out2, hash2, in2).unwrap();
+
+		let snap = sync_handler.live_paid_buy_ids();
+		assert!(snap.awaiting_channel.contains(&201));
+		assert!(snap.awaiting_channel.contains(&202));
+		assert!(snap.unnegotiated_splices.is_empty());
+
+		sync_handler.splice_initiated(&client_node_id, 201, &chan_id, 1001).unwrap();
+		let snap = sync_handler.live_paid_buy_ids();
+		assert!(!snap.awaiting_channel.contains(&201));
+		assert!(snap.awaiting_channel.contains(&202));
+		assert!(snap.unnegotiated_splices.contains(&201));
+		assert_eq!(snap.unnegotiated_splices.len(), 1);
+
+		sync_handler.splice_abandoned(&client_node_id, &chan_id, Some(1001)).unwrap();
+		let snap = sync_handler.live_paid_buy_ids();
+		assert!(snap.awaiting_channel.contains(&201));
+		assert!(snap.awaiting_channel.contains(&202));
+		assert!(snap.unnegotiated_splices.is_empty());
+
+		let done = core::sync::atomic::AtomicBool::new(false);
+		let mut snapshots = 0usize;
+		std::thread::scope(|s| {
+			struct SetDoneOnDrop<'a>(&'a core::sync::atomic::AtomicBool);
+			impl Drop for SetDoneOnDrop<'_> {
+				fn drop(&mut self) {
+					self.0.store(true, Ordering::Release);
+				}
+			}
+
+			let done_ref = &done;
+			let handler_ref = &handler;
+			s.spawn(move || {
+				let _guard = SetDoneOnDrop(done_ref);
+				let sync_w = LSPS2ServiceHandlerSync::from_inner(handler_ref);
+				for i in 0..50u128 {
+					let splice_id = 2000 + i;
+					sync_w.splice_initiated(&client_node_id, 201, &chan_id, splice_id).unwrap();
+					sync_w.splice_abandoned(&client_node_id, &chan_id, Some(splice_id)).unwrap();
+				}
+			});
+
+			while !done.load(Ordering::Acquire) || snapshots == 0 {
+				let snap = sync_handler.live_paid_buy_ids();
+				snapshots += 1;
+				let in_awaiting = snap.awaiting_channel.contains(&201);
+				let in_unneg = snap.unnegotiated_splices.contains(&201);
+				assert!(
+					in_awaiting ^ in_unneg,
+					"buy 201 must be in exactly one set: awaiting={} unnegotiated={}",
+					in_awaiting,
+					in_unneg
+				);
+				assert!(snap.awaiting_channel.contains(&202));
+			}
+		});
+		assert!(snapshots > 0);
+
+		sync_handler.splice_initiated(&client_node_id, 201, &chan_id, 3001).unwrap();
+		sync_handler.splice_negotiated(&client_node_id, &chan_id, Some(3001)).unwrap();
+		let snap = sync_handler.live_paid_buy_ids();
+		assert!(!snap.awaiting_channel.contains(&201));
+		assert!(!snap.unnegotiated_splices.contains(&201));
+		assert!(snap.awaiting_channel.contains(&202));
+
+		nodes[0].node.fail_intercepted_htlc(id2).unwrap();
+		let snap = sync_handler.live_paid_buy_ids();
+		assert!(snap.awaiting_channel.is_empty());
+		assert!(snap.unnegotiated_splices.is_empty());
+
+		nodes[0].node.fail_intercepted_htlc(id1).unwrap();
+		let _ = nodes[0].node.get_and_clear_pending_events();
+		nodes[0].node.process_pending_htlc_forwards();
+		check_added_monitors(&nodes[0], 1);
+		let fail_u = get_htlc_update_msgs(&nodes[0], &payer_node_id);
+		for fail in &fail_u.update_fail_htlcs {
+			nodes[2].node.handle_update_fail_htlc(service_node_id, fail);
+		}
+		do_commitment_signed_dance(&nodes[2], &nodes[0], &fail_u.commitment_signed, false, false);
+		let _ = nodes[2].node.get_and_clear_pending_events();
+		let _ = nodes[0].node.get_and_clear_pending_msg_events();
 	}
 }

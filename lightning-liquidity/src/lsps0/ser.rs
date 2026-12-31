@@ -324,6 +324,7 @@ pub struct LSPSResponseError {
 	/// A string providing a short description of the error.
 	pub message: String,
 	/// A primitive or structured value that contains additional information about the error.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub data: Option<String>,
 }
 
@@ -1019,5 +1020,40 @@ mod tests {
 		// JSON deserialization (the path peer messages take) must reject it too.
 		let json = "\"1900-01-01T00:00:00Z\"";
 		assert!(serde_json::from_str::<LSPSDateTime>(json).is_err());
+	}
+
+	#[test]
+	fn response_error_omits_null_data_and_round_trips() {
+		let err_no_data = LSPSResponseError {
+			code: LSPS0_CLIENT_REJECTED_ERROR_CODE,
+			message: "insufficient confirmed liquidity".to_string(),
+			data: None,
+		};
+		let serialized = serde_json::to_string(&err_no_data).unwrap();
+		assert!(!serialized.contains("\"data\""), "unexpected data field: {}", serialized);
+		let decoded: LSPSResponseError = serde_json::from_str(&serialized).unwrap();
+		assert_eq!(decoded, err_no_data);
+
+		let wire_msg = LSPSMessage::LSPS2(LSPS2Message::Response(
+			LSPSRequestId("req-1".to_string()),
+			crate::lsps2::msgs::LSPS2Response::BuyError(err_no_data.clone()),
+		));
+		let wire_json = serde_json::to_string(&wire_msg).unwrap();
+		assert!(!wire_json.contains("\"data\""), "unexpected data field on wire: {}", wire_json);
+
+		let legacy_null = r#"{"code":1,"message":"insufficient confirmed liquidity","data":null}"#;
+		let decoded_legacy: LSPSResponseError = serde_json::from_str(legacy_null).unwrap();
+		assert_eq!(decoded_legacy, err_no_data);
+
+		let err_with_data = LSPSResponseError {
+			code: LSPS0_CLIENT_REJECTED_ERROR_CODE,
+			message: "rejected".to_string(),
+			data: Some("extra".to_string()),
+		};
+		let serialized_with_data = serde_json::to_string(&err_with_data).unwrap();
+		assert!(serialized_with_data.contains("\"data\":\"extra\""));
+		let decoded_with_data: LSPSResponseError =
+			serde_json::from_str(&serialized_with_data).unwrap();
+		assert_eq!(decoded_with_data, err_with_data);
 	}
 }
