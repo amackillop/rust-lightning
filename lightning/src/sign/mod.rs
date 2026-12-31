@@ -18,6 +18,7 @@ use bitcoin::ecdsa::Signature as EcdsaSignature;
 use bitcoin::locktime::absolute::LockTime;
 use bitcoin::network::Network;
 use bitcoin::opcodes;
+use bitcoin::policy::MAX_STANDARD_TX_WEIGHT;
 use bitcoin::script::{Builder, Script, ScriptBuf};
 use bitcoin::sighash;
 use bitcoin::sighash::EcdsaSighashType;
@@ -37,6 +38,7 @@ use bitcoin::{secp256k1, Psbt, Sequence, Txid, WPubkeyHash, Witness};
 
 use lightning_invoice::RawBolt11Invoice;
 
+use crate::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 use crate::chain::transaction::OutPoint;
 use crate::crypto::utils::{apply_chacha20, hkdf_extract_expand_twice, sign, sign_with_aux_rand};
 use crate::ln::chan_utils;
@@ -144,6 +146,20 @@ pub(crate) const P2WPKH_WITNESS_WEIGHT: u64 = (1 /* witness items */
 	+ 1 /* pubkey push */
 	+ COMPRESSED_PUBLIC_KEY_SIZE) as u64;
 
+/// Witness weight for satisfying a keyed-anchor `to_remote` P2WSH spend.
+const P2WSH_KEYED_ANCHOR_WITNESS_WEIGHT: u64 = {
+	let witness_script_len = 1 /* pubkey push */
+		+ COMPRESSED_PUBLIC_KEY_SIZE
+		+ 1 /* OP_CHECKSIGVERIFY */
+		+ 1 /* OP_1 */
+		+ 1 /* OP_CHECKSEQUENCEVERIFY */;
+	(1 /* witness items */
+		+ 1 /* sig push */
+		+ MAX_STANDARD_SIGNATURE_SIZE
+		+ 1 /* witness script push */
+		+ witness_script_len) as u64
+};
+
 /// Witness weight for satisfying a P2TR key-path spend.
 pub(crate) const P2TR_KEY_PATH_WITNESS_WEIGHT: u64 = (1 /* witness items */
 	+ 1 /* sig push */
@@ -159,6 +175,70 @@ pub(crate) const P2TR_KEY_PATH_WITNESS_WEIGHT: u64 = (1 /* witness items */
 /// scripts on-chain across channels.
 // Note that this MUST remain below the maximum BIP 32 derivation paths (2^31)
 pub const STATIC_PAYMENT_KEY_COUNT: u16 = 1000;
+
+/// The script form of a `to_remote` output paying one of our static payment keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V2StaticPaymentScriptKind {
+	/// P2WPKH, used by `option_static_remotekey` and `option_zero_fee_commitments` channels.
+	P2wpkh,
+	/// P2WSH of `<pubkey> OP_CHECKSIGVERIFY 1 OP_CSV`, used by `anchors_zero_fee_htlc_tx` channels.
+	P2wshKeyedAnchor,
+}
+
+impl V2StaticPaymentScriptKind {
+	fn script_pubkey(self, payment_point: &PublicKey) -> ScriptBuf {
+		let mut features = ChannelTypeFeatures::only_static_remote_key();
+		if self == Self::P2wshKeyedAnchor {
+			features.set_anchors_zero_fee_htlc_tx_required();
+		}
+		get_countersigner_payment_script(&features, payment_point)
+	}
+}
+
+/// A `to_remote` output paying one of our static payment keys, as found by scanning the chain for
+/// [`KeysManager::v2_counterparty_closed_balance_spks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2StaticPaymentOutput {
+	/// The outpoint to spend.
+	pub outpoint: OutPoint,
+	/// The output referenced by the outpoint.
+	pub output: TxOut,
+	/// The derivation index, below [`STATIC_PAYMENT_KEY_COUNT`].
+	pub key_index: u16,
+	/// The script form of the output.
+	pub kind: V2StaticPaymentScriptKind,
+}
+
+/// Signs a `to_remote` input, returning its witness.
+///
+/// Panics if `input_idx` is out of bounds in `spend_tx`.
+fn sign_to_remote_input<C: Signing, ES: EntropySource>(
+	spend_tx: &Transaction, input_idx: usize, value: Amount, payment_key: &SecretKey,
+	kind: V2StaticPaymentScriptKind, secp_ctx: &Secp256k1<C>, entropy_source: &ES,
+) -> Witness {
+	let pubkey = bitcoin::PublicKey::new(PublicKey::from_secret_key(secp_ctx, payment_key));
+	let witness_script = match kind {
+		// The BIP 143 script code of a P2WPKH input is the matching P2PKH script.
+		V2StaticPaymentScriptKind::P2wpkh => ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()),
+		V2StaticPaymentScriptKind::P2wshKeyedAnchor => {
+			chan_utils::get_to_countersigner_keyed_anchor_redeemscript(&pubkey.inner)
+		},
+	};
+	let sighash = hash_to_message!(
+		&sighash::SighashCache::new(spend_tx)
+			.p2wsh_signature_hash(input_idx, &witness_script, value, EcdsaSighashType::All)
+			.expect("input index is in bounds")[..]
+	);
+	let mut signature = sign_with_aux_rand(secp_ctx, &sighash, payment_key, entropy_source)
+		.serialize_der()
+		.to_vec();
+	signature.push(EcdsaSighashType::All as u8);
+	let revealed = match kind {
+		V2StaticPaymentScriptKind::P2wpkh => pubkey.to_bytes(),
+		V2StaticPaymentScriptKind::P2wshKeyedAnchor => witness_script.into_bytes(),
+	};
+	Witness::from_slice(&[signature, revealed])
+}
 
 /// Information about a spendable output to our "payment key".
 ///
@@ -202,16 +282,7 @@ impl StaticPaymentOutputDescriptor {
 	/// shorter.
 	pub fn max_witness_length(&self) -> u64 {
 		if self.needs_csv_1_for_spend() {
-			let witness_script_weight = 1 /* pubkey push */
-				+ COMPRESSED_PUBLIC_KEY_SIZE
-				+ 1 /* OP_CHECKSIGVERIFY */
-				+ 1 /* OP_1 */
-				+ 1 /* OP_CHECKSEQUENCEVERIFY */;
-			(1 /* num witness items */
-				+ 1 /* sig push */
-				+ MAX_STANDARD_SIGNATURE_SIZE
-				+ 1 /* witness script push */
-				+ witness_script_weight) as u64
+			P2WSH_KEYED_ANCHOR_WITNESS_WEIGHT
 		} else {
 			P2WPKH_WITNESS_WEIGHT
 		}
@@ -1444,50 +1515,29 @@ impl InMemorySigner {
 		let spk_v1 = get_countersigner_payment_script(channel_type_features, &payment_point_v1);
 		let spk_v2 = get_countersigner_payment_script(channel_type_features, &payment_point_v2);
 
-		let (remotepubkey, payment_key) = if spk_v1 == descriptor.output.script_pubkey {
-			(bitcoin::PublicKey::new(payment_point_v1), &self.payment_key_v1)
+		let payment_key = if spk_v1 == descriptor.output.script_pubkey {
+			&self.payment_key_v1
 		} else {
 			if spk_v2 != descriptor.output.script_pubkey {
 				return Err(());
 			}
-			(bitcoin::PublicKey::new(payment_point_v2), &self.payment_key_v2)
+			&self.payment_key_v2
 		};
 
-		let witness_script = if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
-			chan_utils::get_to_countersigner_keyed_anchor_redeemscript(&remotepubkey.inner)
+		let kind = if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
+			V2StaticPaymentScriptKind::P2wshKeyedAnchor
 		} else {
-			ScriptBuf::new_p2pkh(&remotepubkey.pubkey_hash())
+			V2StaticPaymentScriptKind::P2wpkh
 		};
-		let sighash = hash_to_message!(
-			&sighash::SighashCache::new(spend_tx)
-				.p2wsh_signature_hash(
-					input_idx,
-					&witness_script,
-					descriptor.output.value,
-					EcdsaSighashType::All
-				)
-				.unwrap()[..]
-		);
-		let remotesig = sign_with_aux_rand(secp_ctx, &sighash, payment_key, &self);
-		let payment_script = if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
-			witness_script.to_p2wsh()
-		} else {
-			ScriptBuf::new_p2wpkh(&remotepubkey.wpubkey_hash().unwrap())
-		};
-
-		if payment_script != descriptor.output.script_pubkey {
-			return Err(());
-		}
-
-		let mut witness = Vec::with_capacity(2);
-		witness.push(remotesig.serialize_der().to_vec());
-		witness[0].push(EcdsaSighashType::All as u8);
-		if channel_type_features.supports_anchors_zero_fee_htlc_tx() {
-			witness.push(witness_script.to_bytes());
-		} else {
-			witness.push(remotepubkey.to_bytes());
-		}
-		Ok(witness.into())
+		Ok(sign_to_remote_input(
+			spend_tx,
+			input_idx,
+			descriptor.output.value,
+			payment_key,
+			kind,
+			secp_ctx,
+			&self,
+		))
 	}
 
 	/// Sign the single input of `spend_tx` at index `input_idx` which spends the output
@@ -2173,24 +2223,117 @@ impl KeysManager {
 	pub fn possible_v2_counterparty_closed_balance_spks<C: Signing>(
 		&self, secp_ctx: &Secp256k1<C>,
 	) -> Vec<ScriptBuf> {
-		let mut res = Vec::with_capacity(usize::from(STATIC_PAYMENT_KEY_COUNT) * 2);
-		let static_remote_key_features = ChannelTypeFeatures::only_static_remote_key();
-		let mut zero_fee_htlc_features = ChannelTypeFeatures::only_static_remote_key();
-		zero_fee_htlc_features.set_anchors_zero_fee_htlc_tx_required();
-		for idx in 0..STATIC_PAYMENT_KEY_COUNT {
-			let key = self
-				.static_payment_key
-				.derive_priv(
-					&self.secp_ctx,
-					&ChildNumber::from_hardened_idx(u32::from(idx)).expect("key space exhausted"),
-				)
-				.expect("Your RNG is busted")
-				.private_key;
+		self.v2_static_payment_spks(secp_ctx).map(|(_, _, spk)| spk).collect()
+	}
+
+	/// The scripts of [`Self::possible_v2_counterparty_closed_balance_spks`], each with the
+	/// derivation index and script kind a [`V2StaticPaymentOutput`] needs to spend it.
+	pub fn v2_counterparty_closed_balance_spks(
+		&self,
+	) -> Vec<(u16, V2StaticPaymentScriptKind, ScriptBuf)> {
+		self.v2_static_payment_spks(&self.secp_ctx).collect()
+	}
+
+	fn v2_static_payment_spks<'a, C: Signing>(
+		&'a self, secp_ctx: &'a Secp256k1<C>,
+	) -> impl Iterator<Item = (u16, V2StaticPaymentScriptKind, ScriptBuf)> + 'a {
+		(0..STATIC_PAYMENT_KEY_COUNT).flat_map(move |idx| {
+			let key = self.derive_payment_key_v2(u64::from(idx));
 			let pubkey = PublicKey::from_secret_key(secp_ctx, &key);
-			res.push(get_countersigner_payment_script(&static_remote_key_features, &pubkey));
-			res.push(get_countersigner_payment_script(&zero_fee_htlc_features, &pubkey));
+			[V2StaticPaymentScriptKind::P2wpkh, V2StaticPaymentScriptKind::P2wshKeyedAnchor]
+				.map(|kind| (idx, kind, kind.script_pubkey(&pubkey)))
+		})
+	}
+
+	/// Builds and signs a transaction sweeping `outputs` to a single `destination_script` output,
+	/// needing only the seed this [`KeysManager`] was built from.
+	///
+	/// Every input signals replaceability, and `locktime` is enforced, so pass the current block
+	/// height to avoid fee sniping. Each output must have at least one confirmation before the
+	/// transaction can be broadcast if it is a [`V2StaticPaymentScriptKind::P2wshKeyedAnchor`].
+	///
+	/// Returns `Err(())` if `outputs` is empty or repeats an outpoint, if a `key_index` is out of
+	/// range or does not derive the output's `script_pubkey` for its `kind`, if the input total
+	/// exceeds [`Amount::MAX_MONEY`], if `feerate_sat_per_1000_weight` is below
+	/// [`FEERATE_FLOOR_SATS_PER_KW`], if the transaction would exceed the standard weight limit,
+	/// or if the value left after the fee is below the destination's dust limit.
+	pub fn sign_v2_static_payment_outputs(
+		&self, outputs: &[V2StaticPaymentOutput], destination_script: ScriptBuf,
+		feerate_sat_per_1000_weight: u32, locktime: LockTime, secp_ctx: &Secp256k1<All>,
+	) -> Result<Transaction, ()> {
+		if outputs.is_empty() || feerate_sat_per_1000_weight < FEERATE_FLOOR_SATS_PER_KW {
+			return Err(());
 		}
-		res
+
+		let mut spent = hash_set_with_capacity(outputs.len());
+		let mut input_value = Amount::ZERO;
+		let mut witness_weight = 0;
+		let mut input = Vec::with_capacity(outputs.len());
+		let mut payment_keys = Vec::with_capacity(outputs.len());
+		for output in outputs {
+			// `derive_payment_key_v2` wraps out-of-range indices rather than refusing them.
+			if output.key_index >= STATIC_PAYMENT_KEY_COUNT || !spent.insert(output.outpoint) {
+				return Err(());
+			}
+			let payment_key = self.derive_payment_key_v2(u64::from(output.key_index));
+			let payment_point = PublicKey::from_secret_key(secp_ctx, &payment_key);
+			if output.kind.script_pubkey(&payment_point) != output.output.script_pubkey {
+				return Err(());
+			}
+			input_value = input_value
+				.checked_add(output.output.value)
+				.filter(|total| *total <= Amount::MAX_MONEY)
+				.ok_or(())?;
+			let (sequence, max_witness_weight) = match output.kind {
+				V2StaticPaymentScriptKind::P2wpkh => {
+					(Sequence::ENABLE_RBF_NO_LOCKTIME, P2WPKH_WITNESS_WEIGHT)
+				},
+				V2StaticPaymentScriptKind::P2wshKeyedAnchor => {
+					(Sequence::from_height(1), P2WSH_KEYED_ANCHOR_WITNESS_WEIGHT)
+				},
+			};
+			// A ground low-R signature is one byte shorter than the maximum.
+			witness_weight += max_witness_weight - u64::from(cfg!(feature = "grind_signatures"));
+			input.push(TxIn {
+				previous_output: output.outpoint.into_bitcoin_outpoint(),
+				script_sig: ScriptBuf::new(),
+				sequence,
+				witness: Witness::new(),
+			});
+			payment_keys.push(payment_key);
+		}
+
+		let mut tx = Transaction {
+			version: Version::TWO,
+			lock_time: locktime,
+			input,
+			output: vec![TxOut { value: Amount::ZERO, script_pubkey: destination_script }],
+		};
+		// The unsigned weight omits the segwit marker and flag (2 WU) and every witness.
+		let weight = tx.weight().to_wu() + 2 + witness_weight;
+		if weight > u64::from(MAX_STANDARD_TX_WEIGHT) {
+			return Err(());
+		}
+		let fee = (weight * u64::from(feerate_sat_per_1000_weight)).div_ceil(1000);
+		let output_value = input_value.checked_sub(Amount::from_sat(fee)).ok_or(())?;
+		if output_value < tx.output[0].script_pubkey.minimal_non_dust() {
+			return Err(());
+		}
+		tx.output[0].value = output_value;
+
+		let witnesses: Vec<Witness> = outputs
+			.iter()
+			.zip(&payment_keys)
+			.enumerate()
+			.map(|(idx, (output, payment_key))| {
+				let value = output.output.value;
+				sign_to_remote_input(&tx, idx, value, payment_key, output.kind, secp_ctx, &self)
+			})
+			.collect();
+		for (input, witness) in tx.input.iter_mut().zip(witnesses) {
+			input.witness = witness;
+		}
+		Ok(tx)
 	}
 
 	fn derive_payment_key_v2(&self, key_idx: u64) -> SecretKey {
@@ -2809,6 +2952,220 @@ fn sweep_weight_estimate_accounts_for_to_self_delay() {
 			max_estimate - (4 - push_len),
 			"wrong sweep-weight estimate for to_self_delay={to_self_delay}",
 		);
+	}
+}
+
+#[cfg(test)]
+mod v2_static_payment_tests {
+	use super::*;
+	use crate::ln::functional_test_utils::do_check_spends;
+
+	const FEERATE: u32 = 1_000;
+	const KINDS: [V2StaticPaymentScriptKind; 2] =
+		[V2StaticPaymentScriptKind::P2wpkh, V2StaticPaymentScriptKind::P2wshKeyedAnchor];
+
+	fn keys() -> KeysManager {
+		KeysManager::new(&[42; 32], 0, 0, true)
+	}
+
+	fn destination() -> ScriptBuf {
+		ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(&[2; 33]))
+	}
+
+	fn output(
+		keys: &KeysManager, key_index: u16, kind: V2StaticPaymentScriptKind, vout: u16, sats: u64,
+	) -> V2StaticPaymentOutput {
+		let key = keys.derive_payment_key_v2(u64::from(key_index));
+		let script_pubkey = kind.script_pubkey(&PublicKey::from_secret_key(&keys.secp_ctx, &key));
+		V2StaticPaymentOutput {
+			outpoint: OutPoint { txid: Txid::from_byte_array([1; 32]), index: vout },
+			output: TxOut { value: Amount::from_sat(sats), script_pubkey },
+			key_index,
+			kind,
+		}
+	}
+
+	fn sign_at(
+		keys: &KeysManager, outputs: &[V2StaticPaymentOutput], feerate: u32,
+	) -> Result<Transaction, ()> {
+		let locktime = LockTime::from_consensus(800_000);
+		let secp_ctx = Secp256k1::new();
+		keys.sign_v2_static_payment_outputs(outputs, destination(), feerate, locktime, &secp_ctx)
+	}
+
+	/// The weight the fee was charged on: the signed weight plus what each signature fell short of
+	/// the assumed length.
+	fn estimated_weight(tx: &Transaction) -> u64 {
+		let max_sig_len =
+			MAX_STANDARD_SIGNATURE_SIZE - usize::from(cfg!(feature = "grind_signatures"));
+		let shortfall: usize = tx.input.iter().map(|i| max_sig_len - i.witness[0].len()).sum();
+		tx.weight().to_wu() + shortfall as u64
+	}
+
+	fn fee_of(tx: &Transaction, outputs: &[V2StaticPaymentOutput]) -> u64 {
+		let input: u64 = outputs.iter().map(|o| o.output.value.to_sat()).sum();
+		input - tx.output[0].value.to_sat()
+	}
+
+	fn assert_scripts_verify(tx: &Transaction, outputs: &[V2StaticPaymentOutput]) {
+		let get_output = |outpoint: &bitcoin::OutPoint| {
+			outputs
+				.iter()
+				.find(|o| o.outpoint.into_bitcoin_outpoint() == *outpoint)
+				.map(|o| o.output.clone())
+		};
+		do_check_spends(tx, get_output, false);
+	}
+
+	#[test]
+	fn spks_carry_the_index_and_kind_that_spend_them() {
+		let keys = keys();
+		let spks = keys.v2_counterparty_closed_balance_spks();
+		assert_eq!(spks.len(), usize::from(STATIC_PAYMENT_KEY_COUNT) * 2);
+		let plain: Vec<_> = spks.iter().map(|(_, _, spk)| spk.clone()).collect();
+		assert_eq!(plain, keys.possible_v2_counterparty_closed_balance_spks(&Secp256k1::new()));
+		for (idx, kind, spk) in [&spks[0], &spks[1], &spks[1999]] {
+			assert_eq!(*spk, output(&keys, *idx, *kind, 0, 1).output.script_pubkey);
+		}
+		assert_eq!(
+			(spks[1999].0, spks[1999].1),
+			(999, V2StaticPaymentScriptKind::P2wshKeyedAnchor)
+		);
+	}
+
+	#[test]
+	fn signs_both_script_kinds_in_one_transaction() {
+		let keys = keys();
+		let outputs = [
+			output(&keys, 0, V2StaticPaymentScriptKind::P2wpkh, 0, 50_000),
+			output(&keys, 999, V2StaticPaymentScriptKind::P2wshKeyedAnchor, 1, 60_000),
+		];
+		let tx = sign_at(&keys, &outputs, FEERATE).unwrap();
+
+		assert_eq!(tx.version, Version::TWO);
+		assert_eq!(tx.lock_time, LockTime::from_consensus(800_000));
+		assert_eq!(tx.input[0].sequence, Sequence(0xfffffffd));
+		assert_eq!(tx.input[1].sequence, Sequence(1));
+		assert_eq!(tx.output.len(), 1);
+		assert_eq!(tx.output[0].script_pubkey, destination());
+
+		for (idx, spent) in outputs.iter().enumerate() {
+			let witness = &tx.input[idx].witness;
+			assert_eq!(witness.len(), 2);
+			let key = keys.derive_payment_key_v2(u64::from(spent.key_index));
+			let pubkey = PublicKey::from_secret_key(&keys.secp_ctx, &key);
+			let mut cache = sighash::SighashCache::new(&tx);
+			let value = spent.output.value;
+			let ty = EcdsaSighashType::All;
+			let sighash = match spent.kind {
+				V2StaticPaymentScriptKind::P2wpkh => {
+					assert_eq!(witness[1], pubkey.serialize());
+					let spk = &spent.output.script_pubkey;
+					hash_to_message!(&cache.p2wpkh_signature_hash(idx, spk, value, ty).unwrap()[..])
+				},
+				V2StaticPaymentScriptKind::P2wshKeyedAnchor => {
+					let script =
+						chan_utils::get_to_countersigner_keyed_anchor_redeemscript(&pubkey);
+					assert_eq!(&witness[1], script.as_bytes());
+					hash_to_message!(
+						&cache.p2wsh_signature_hash(idx, &script, value, ty).unwrap()[..]
+					)
+				},
+			};
+			let (hash_type, der) = witness[0].split_last().unwrap();
+			assert_eq!(*hash_type, ty as u8);
+			let signature = Signature::from_der(der).unwrap();
+			keys.secp_ctx.verify_ecdsa(&sighash, &signature, &pubkey).unwrap();
+		}
+		assert_scripts_verify(&tx, &outputs);
+	}
+
+	#[test]
+	fn fee_is_the_ceiling_of_the_maximum_signed_weight() {
+		let keys = keys();
+		for kind in KINDS {
+			let outputs = [output(&keys, 7, kind, 0, 100_000)];
+			for feerate in [FEERATE_FLOOR_SATS_PER_KW, 1_001, 12_345] {
+				let tx = sign_at(&keys, &outputs, feerate).unwrap();
+				let expected = (estimated_weight(&tx) * u64::from(feerate)).div_ceil(1000);
+				assert_eq!(fee_of(&tx, &outputs), expected);
+			}
+		}
+	}
+
+	#[test]
+	fn weight_counts_a_three_byte_input_count() {
+		let keys = keys();
+		let outputs: Vec<_> = (0..253)
+			.map(|vout| output(&keys, vout % 2, KINDS[usize::from(vout % 2)], vout, 10_000))
+			.collect();
+		let tx = sign_at(&keys, &outputs, FEERATE).unwrap();
+		assert_eq!(fee_of(&tx, &outputs), estimated_weight(&tx));
+		assert_scripts_verify(&tx, &outputs);
+	}
+
+	#[test]
+	fn leaves_at_least_the_dust_limit() {
+		let keys = keys();
+		let kind = V2StaticPaymentScriptKind::P2wpkh;
+		let probe = [output(&keys, 0, kind, 0, 100_000)];
+		let fee = fee_of(&sign_at(&keys, &probe, FEERATE).unwrap(), &probe);
+		let dust = destination().minimal_non_dust().to_sat();
+
+		let at_limit = [output(&keys, 0, kind, 0, fee + dust)];
+		let tx = sign_at(&keys, &at_limit, FEERATE).unwrap();
+		assert_eq!(tx.output[0].value.to_sat(), dust);
+
+		for sats in [fee + dust - 1, fee - 1] {
+			assert_eq!(sign_at(&keys, &[output(&keys, 0, kind, 0, sats)], FEERATE), Err(()));
+		}
+	}
+
+	#[test]
+	fn refuses_invalid_requests() {
+		let keys = keys();
+		let kind = V2StaticPaymentScriptKind::P2wpkh;
+		let good = output(&keys, 0, kind, 0, 100_000);
+		assert!(sign_at(&keys, core::slice::from_ref(&good), FEERATE_FLOOR_SATS_PER_KW).is_ok());
+
+		assert_eq!(sign_at(&keys, &[], FEERATE), Err(()));
+		let below_floor = FEERATE_FLOOR_SATS_PER_KW - 1;
+		assert_eq!(sign_at(&keys, core::slice::from_ref(&good), below_floor), Err(()));
+		assert_eq!(sign_at(&keys, &[good.clone(), good.clone()], FEERATE), Err(()));
+
+		// Index 1000 would wrap to index 0, whose script this output pays.
+		let out_of_range = V2StaticPaymentOutput { key_index: 1000, ..good.clone() };
+		assert_eq!(sign_at(&keys, &[out_of_range], FEERATE), Err(()));
+		let wrong_index = V2StaticPaymentOutput { key_index: 1, ..good.clone() };
+		assert_eq!(sign_at(&keys, &[wrong_index], FEERATE), Err(()));
+		let wrong_kind =
+			V2StaticPaymentOutput { kind: V2StaticPaymentScriptKind::P2wshKeyedAnchor, ..good };
+		assert_eq!(sign_at(&keys, &[wrong_kind], FEERATE), Err(()));
+	}
+
+	#[test]
+	fn refuses_an_input_total_above_the_money_supply() {
+		let keys = keys();
+		let kind = V2StaticPaymentScriptKind::P2wpkh;
+		let max = Amount::MAX_MONEY.to_sat();
+		assert!(sign_at(&keys, &[output(&keys, 0, kind, 0, max)], FEERATE).is_ok());
+		for extra in [1, u64::MAX] {
+			let outputs = [output(&keys, 0, kind, 0, max), output(&keys, 0, kind, 1, extra)];
+			assert_eq!(sign_at(&keys, &outputs, FEERATE), Err(()));
+		}
+	}
+
+	#[test]
+	fn refuses_a_transaction_above_the_standard_weight() {
+		let keys = keys();
+		let template = output(&keys, 0, V2StaticPaymentScriptKind::P2wpkh, 0, 10_000);
+		let outputs: Vec<_> = (0..1_500)
+			.map(|index| {
+				let outpoint = OutPoint { index, ..template.outpoint };
+				V2StaticPaymentOutput { outpoint, ..template.clone() }
+			})
+			.collect();
+		assert_eq!(sign_at(&keys, &outputs, FEERATE), Err(()));
 	}
 }
 

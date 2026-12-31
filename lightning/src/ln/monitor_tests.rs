@@ -3525,7 +3525,7 @@ fn do_test_anchors_monitor_fixes_counterparty_payment_script_on_reload(confirm_c
 	let pubkey = bitcoin::PublicKey::from_private_key(&secp, &privkey);
 	let p2wpkh_script = ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash().unwrap());
 	get_monitor!(nodes[1], chan_id).set_counterparty_payment_script(p2wpkh_script.clone());
-	assert_eq!(get_monitor!(nodes[1], chan_id).get_counterparty_payment_script(), p2wpkh_script);
+	assert_eq!(get_monitor!(nodes[1], chan_id).get_counterparty_payment_script(), Some(p2wpkh_script));
 
 	// Confirm the counterparty's commitment and reload the monitor (either before or after) such
 	// that we arrive at the correct `counterparty_payment_script` after the reload.
@@ -3567,7 +3567,7 @@ fn do_test_anchors_monitor_fixes_counterparty_payment_script_on_reload(confirm_c
 		commitment_tx_conf_height
 	};
 	check_closed_event(&nodes[1], 1, ClosureReason::CommitmentTxConfirmed, &[nodes[0].node.get_our_node_id()], 100000);
-	assert!(get_monitor!(nodes[1], chan_id).get_counterparty_payment_script().is_p2wsh());
+	assert!(get_monitor!(nodes[1], chan_id).get_counterparty_payment_script().unwrap().is_p2wsh());
 
 	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
@@ -4726,4 +4726,25 @@ fn non_anchor_force_close_and_claim_broadcast_types() {
 
 	expect_payment_claimed!(nodes[1], hash, 10_000_000);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+}
+
+#[test]
+fn monitor_exposes_static_remotekey_counterparty_payment_script() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = false;
+	config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = false;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, chan_id, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+
+	let script = get_monitor!(nodes[1], chan_id).get_counterparty_payment_script().unwrap();
+	assert!(script.is_p2wpkh());
+
+	let commitment_tx = get_local_commitment_txn!(nodes[0], chan_id).remove(0);
+	check_spends!(commitment_tx, funding_tx);
+	assert_eq!(commitment_tx.output.iter().filter(|o| o.script_pubkey == script).count(), 1);
 }

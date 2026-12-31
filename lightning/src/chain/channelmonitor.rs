@@ -2775,9 +2775,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		}
 	}
 
-	#[cfg(test)]
-	pub fn get_counterparty_payment_script(&self) -> ScriptBuf {
-		self.inner.lock().unwrap().counterparty_payment_script.clone()
+	/// The `script_pubkey` which pays us on the counterparty's commitment transactions.
+	///
+	/// Currently always `Some`.
+	pub fn get_counterparty_payment_script(&self) -> Option<ScriptBuf> {
+		Some(self.inner.lock().unwrap().counterparty_payment_script.clone())
 	}
 
 	#[cfg(test)]
