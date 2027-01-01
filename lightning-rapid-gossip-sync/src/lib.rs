@@ -82,6 +82,7 @@ extern crate criterion;
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 
+use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering};
 use lightning::io;
@@ -92,15 +93,110 @@ use lightning::util::logger::Logger;
 /// Core functionality of this crate
 mod processing;
 
+/// Runtime limits on what [`RapidGossipSync`] accepts into its [`NetworkGraph`].
+///
+/// Every field defaults to `None`, preserving LDK's built-in limits.
+///
+/// Exceeding `max_snapshot_bytes`, `max_channels`, `max_nodes`, or `max_feature_bytes` on a
+/// snapshot's v2 `default_node_features` rejects the snapshot with
+/// [`GraphSyncError::BoundExceeded`]. Exceeding `max_node_addresses`, or `max_feature_bytes` on
+/// per-node custom features or per-channel features, skips only the offending entry and continues
+/// applying the rest of the snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphSyncBounds {
+	/// Maximum live channels permitted in the graph after applying the snapshot (excluding
+	/// skipped and already-known entries). Any `Some` value also rejects snapshots advertising
+	/// more than `630,000` announcements (`CHAN_COUNT_ESTIMATE * 10`). Exceeding this bound
+	/// rejects the snapshot.
+	pub max_channels: Option<u32>,
+	/// Maximum live nodes permitted in the graph (and node entries in a snapshot). Exceeding
+	/// this bound rejects the snapshot.
+	pub max_nodes: Option<u32>,
+	/// Maximum byte length of a single snapshot slice. Exceeding this bound rejects the snapshot.
+	pub max_snapshot_bytes: Option<u32>,
+	/// Maximum byte length of any feature vector. Exceeding this bound on v2
+	/// `default_node_features` rejects the snapshot; exceeding it on per-node custom features or
+	/// per-channel features skips only the offending entry.
+	pub max_feature_bytes: Option<u16>,
+	/// Maximum socket addresses permitted on a single node entry. Exceeding this bound skips only
+	/// that node's announcement update.
+	pub max_node_addresses: Option<u8>,
+}
+
+/// Reason a Rapid Gossip Sync snapshot was rejected by [`GraphSyncBounds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphSyncBoundError {
+	/// A snapshot `default_node_features` entry exceeded `max_feature_bytes`.
+	FeatureVectorTooLarge {
+		/// Encoded feature vector length in bytes.
+		bytes: u32,
+		/// Configured maximum byte length.
+		max: u16,
+	},
+	/// Snapshot byte length exceeded `max_snapshot_bytes`.
+	///
+	/// `actual` is `None` when a transport aborts streaming before reading the full body.
+	SnapshotTooLarge {
+		/// Actual snapshot length in bytes when known.
+		actual: Option<u32>,
+		/// Configured maximum snapshot length in bytes.
+		max: u32,
+	},
+	/// Snapshot or resulting graph channel count exceeded the effective channel limit.
+	TooManyChannels {
+		/// Resulting or advertised channel count that exceeded `max`.
+		count: u32,
+		/// Effective maximum number of live channels (at most `630,000` for advertised counts).
+		max: u32,
+	},
+	/// Snapshot or resulting graph node count exceeded `max_nodes`.
+	TooManyNodes {
+		/// Resulting or advertised node count that exceeded `max`.
+		count: u32,
+		/// Configured maximum number of live nodes.
+		max: u32,
+	},
+}
+
+impl fmt::Display for GraphSyncBoundError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::FeatureVectorTooLarge { bytes, max } => {
+				write!(f, "RGS feature vector length {} exceeded max_feature_bytes {}", bytes, max)
+			},
+			Self::SnapshotTooLarge { actual: Some(actual), max } => {
+				write!(f, "RGS snapshot length {} exceeded max_snapshot_bytes {}", actual, max)
+			},
+			Self::SnapshotTooLarge { actual: None, max } => {
+				write!(f, "RGS snapshot length exceeded max_snapshot_bytes {}", max)
+			},
+			Self::TooManyChannels { count, max } => {
+				write!(f, "RGS channel count {} exceeded max_channels {}", count, max)
+			},
+			Self::TooManyNodes { count, max } => {
+				write!(f, "RGS node count {} exceeded max_nodes {}", count, max)
+			},
+		}
+	}
+}
+
 /// All-encompassing standard error type that processing can return
 #[derive(Debug)]
 pub enum GraphSyncError {
+	/// The snapshot or resulting graph exceeded a limit configured in [`GraphSyncBounds`].
+	BoundExceeded(GraphSyncBoundError),
 	/// Error trying to read the update data, typically due to an erroneous data length indication
 	/// that is greater than the actual amount of data provided
 	DecodeError(DecodeError),
 	/// Error applying the patch to the network graph, usually the result of updates that are too
 	/// old or missing prerequisite data to the application of updates out of order
 	LightningError(LightningError),
+}
+
+impl From<GraphSyncBoundError> for GraphSyncError {
+	fn from(error: GraphSyncBoundError) -> Self {
+		Self::BoundExceeded(error)
+	}
 }
 
 impl From<io::Error> for GraphSyncError {
@@ -195,6 +291,89 @@ impl<NG: Deref<Target = NetworkGraph<L>>, L: Logger> RapidGossipSync<NG, L> {
 	) -> Result<u32, GraphSyncError> {
 		let mut read_cursor = io::Cursor::new(update_data);
 		self.update_network_graph_from_byte_stream_no_std(&mut read_cursor, current_time_unix)
+	}
+
+	/// Update network graph from binary data while enforcing [`GraphSyncBounds`].
+	///
+	/// Validates the entire snapshot before mutating the underlying [`NetworkGraph`]. Because
+	/// pre-validation does not hold a graph write lock across apply, preserving the existing graph
+	/// and its sync timestamp on error requires callers to serialize sync calls and not
+	/// concurrently insert channels into the same [`NetworkGraph`]. Concurrent removals (such as
+	/// stale-channel pruning and failed-payment updates) are safe, and the configured channel and
+	/// node caps still hold atomically under the graph write locks.
+	#[cfg(feature = "std")]
+	pub fn update_network_graph_with_bounds(
+		&self, update_data: &[u8], bounds: GraphSyncBounds,
+	) -> Result<u32, GraphSyncError> {
+		self.update_network_graph_no_std_with_bounds(
+			update_data,
+			Self::current_time_unix_std(),
+			bounds,
+		)
+	}
+
+	/// Update network graph from binary data while enforcing [`GraphSyncBounds`].
+	///
+	/// Validates the entire snapshot before mutating the underlying [`NetworkGraph`]. Because
+	/// pre-validation does not hold a graph write lock across apply, preserving the existing graph
+	/// and its sync timestamp on error requires callers to serialize sync calls and not
+	/// concurrently insert channels into the same [`NetworkGraph`]. Concurrent removals (such as
+	/// stale-channel pruning and failed-payment updates) are safe, and the configured channel and
+	/// node caps still hold atomically under the graph write locks.
+	pub fn update_network_graph_no_std_with_bounds(
+		&self, update_data: &[u8], current_time_unix: Option<u64>, bounds: GraphSyncBounds,
+	) -> Result<u32, GraphSyncError> {
+		self.validate_rgs_slice(update_data, current_time_unix, bounds, false)?;
+		let mut read_cursor = io::Cursor::new(update_data);
+		self.apply_network_graph_from_byte_stream_no_std(
+			&mut read_cursor,
+			current_time_unix,
+			bounds,
+		)
+	}
+
+	/// Replace the entire network graph from a full snapshot while enforcing [`GraphSyncBounds`].
+	///
+	/// Validates the snapshot before calling [`NetworkGraph::clear`], rejecting empty or
+	/// all-skipped snapshots and, when a current time is available, snapshots dated more than 7
+	/// days in the past or more than 8 days in the future (whose 7-day-backdated updates would be
+	/// pruned or rejected as too far in the future). Reuses allocated map capacity on success.
+	/// Because pre-validation does not hold a graph write lock across [`NetworkGraph::clear`] and
+	/// apply, callers must exclude concurrent mutations to the same [`NetworkGraph`] (including
+	/// sync calls, stale-channel pruning, and failed-payment updates); the configured channel and
+	/// node caps still hold atomically under the graph write locks.
+	#[cfg(feature = "std")]
+	pub fn replace_network_graph_with_bounds(
+		&self, snapshot_data: &[u8], bounds: GraphSyncBounds,
+	) -> Result<u32, GraphSyncError> {
+		self.replace_network_graph_no_std_with_bounds(
+			snapshot_data,
+			Self::current_time_unix_std(),
+			bounds,
+		)
+	}
+
+	/// Replace the entire network graph from a full snapshot while enforcing [`GraphSyncBounds`].
+	///
+	/// Validates the snapshot before calling [`NetworkGraph::clear`], rejecting empty or
+	/// all-skipped snapshots and, when a current time is available, snapshots dated more than 7
+	/// days in the past or more than 8 days in the future (whose 7-day-backdated updates would be
+	/// pruned or rejected as too far in the future). Reuses allocated map capacity on success.
+	/// Because pre-validation does not hold a graph write lock across [`NetworkGraph::clear`] and
+	/// apply, callers must exclude concurrent mutations to the same [`NetworkGraph`] (including
+	/// sync calls, stale-channel pruning, and failed-payment updates); the configured channel and
+	/// node caps still hold atomically under the graph write locks.
+	pub fn replace_network_graph_no_std_with_bounds(
+		&self, snapshot_data: &[u8], current_time_unix: Option<u64>, bounds: GraphSyncBounds,
+	) -> Result<u32, GraphSyncError> {
+		self.validate_rgs_slice(snapshot_data, current_time_unix, bounds, true)?;
+		self.network_graph.clear();
+		let mut read_cursor = io::Cursor::new(snapshot_data);
+		self.apply_network_graph_from_byte_stream_no_std(
+			&mut read_cursor,
+			current_time_unix,
+			bounds,
+		)
 	}
 
 	/// Gets a reference to the underlying [`NetworkGraph`] which was provided in
