@@ -747,6 +747,24 @@ pub(crate) mod futures_util {
 use core::task;
 use futures_util::{dummy_waker, Joiner, OptionalSelector, Selector, SelectorOutput};
 
+/// Runtime options controlling background task persistence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundProcessorOptions {
+	/// Whether to persist the [`NetworkGraph`] to the [`KVStore`] during periodic pruning
+	/// and on shutdown. Defaults to `true`.
+	///
+	/// Setting this to `false` skips `network_graph.encode()` and `kv_store.write(...)` for
+	/// the network graph while keeping periodic stale-channel pruning and failed-payment
+	/// graph updates active.
+	pub persist_network_graph: bool,
+}
+
+impl Default for BackgroundProcessorOptions {
+	fn default() -> Self {
+		Self { persist_network_graph: true }
+	}
+}
+
 /// Processes background events in a future.
 ///
 /// `sleeper` should return a future which completes in the given amount of time and returns a
@@ -963,6 +981,79 @@ pub async fn process_events_async<
 	onion_messenger: Option<OM>, gossip_sync: GossipSync<PGS, RGS, G, UL, L>, peer_manager: PM,
 	liquidity_manager: Option<LM>, sweeper: Option<OS>, logger: L, scorer: Option<S>,
 	sleeper: Sleeper, mobile_interruptable_platform: bool, fetch_time: FetchTime,
+) -> Result<(), lightning::io::Error>
+where
+	M::Target: AChainMonitor<Signer = <CM::Target as AChannelManager>::Signer, Logger = L>,
+	CM::Target: AChannelManager,
+	OM::Target: AOnionMessenger,
+	PM::Target: APeerManager,
+	LM::Target: ALiquidityManager,
+	D::Target: ChangeDestinationSource,
+{
+	process_events_async_with_options(
+		kv_store,
+		event_handler,
+		chain_monitor,
+		channel_manager,
+		onion_messenger,
+		gossip_sync,
+		peer_manager,
+		liquidity_manager,
+		sweeper,
+		logger,
+		scorer,
+		sleeper,
+		mobile_interruptable_platform,
+		fetch_time,
+		BackgroundProcessorOptions::default(),
+	)
+	.await
+}
+
+/// Processes background events in a future with explicit [`BackgroundProcessorOptions`].
+///
+/// Identical to [`process_events_async`] except that `options` controls optional persistence
+/// behavior such as whether the [`NetworkGraph`] is persisted during periodic pruning and on
+/// shutdown.
+pub async fn process_events_async_with_options<
+	'a,
+	UL: UtxoLookup,
+	G: Deref<Target = NetworkGraph<L>>,
+	L: Logger,
+	EventHandlerFuture: core::future::Future<Output = Result<(), ReplayEvent>>,
+	EventHandler: Fn(Event) -> EventHandlerFuture,
+	M: Deref,
+	CM: Deref,
+	OM: Deref,
+	PGS: Deref<Target = P2PGossipSync<G, UL, L>>,
+	RGS: Deref<Target = RapidGossipSync<G, L>>,
+	PM: Deref,
+	LM: Deref,
+	D: Deref,
+	O: OutputSpender,
+	K: KVStore,
+	OS: Deref<
+		Target = OutputSweeper<
+			<M::Target as AChainMonitor>::Broadcaster,
+			D,
+			<M::Target as AChainMonitor>::FeeEstimator,
+			<M::Target as AChainMonitor>::Filter,
+			K,
+			L,
+			O,
+		>,
+	>,
+	S: Deref<Target = SC>,
+	SC: for<'b> WriteableScore<'b>,
+	SleepFuture: core::future::Future<Output = bool> + core::marker::Unpin,
+	Sleeper: Fn(Duration) -> SleepFuture,
+	FetchTime: Fn() -> Option<Duration>,
+>(
+	kv_store: K, event_handler: EventHandler, chain_monitor: M, channel_manager: CM,
+	onion_messenger: Option<OM>, gossip_sync: GossipSync<PGS, RGS, G, UL, L>, peer_manager: PM,
+	liquidity_manager: Option<LM>, sweeper: Option<OS>, logger: L, scorer: Option<S>,
+	sleeper: Sleeper, mobile_interruptable_platform: bool, fetch_time: FetchTime,
+	options: BackgroundProcessorOptions,
 ) -> Result<(), lightning::io::Error>
 where
 	M::Target: AChainMonitor<Signer = <CM::Target as AChannelManager>::Signer, Logger = L>,
@@ -1214,32 +1305,40 @@ where
 			// The network graph must not be pruned while rapid sync completion is pending
 			if let Some(network_graph) = gossip_sync.prunable_network_graph() {
 				if let Some(duration_since_epoch) = fetch_time() {
-					log_trace!(logger, "Pruning and persisting network graph.");
+					if options.persist_network_graph {
+						log_trace!(logger, "Pruning and persisting network graph.");
+					} else {
+						log_trace!(logger, "Pruning network graph.");
+					}
 					network_graph.remove_stale_channels_and_tracking_with_time(
 						duration_since_epoch.as_secs(),
 					);
 				} else {
 					log_warn!(logger, "Not pruning network graph, consider implementing the fetch_time argument or calling remove_stale_channels_and_tracking_with_time manually.");
-					log_trace!(logger, "Persisting network graph.");
-				}
-				let fut = async {
-					if let Err(e) = kv_store
-						.write(
-							NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
-							NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
-							NETWORK_GRAPH_PERSISTENCE_KEY,
-							network_graph.encode(),
-						)
-						.await
-					{
-						log_error!(logger, "Error: Failed to persist network graph, check your disk and permissions {}",e);
+					if options.persist_network_graph {
+						log_trace!(logger, "Persisting network graph.");
 					}
+				}
+				if options.persist_network_graph {
+					let fut = async {
+						if let Err(e) = kv_store
+							.write(
+								NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+								NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+								NETWORK_GRAPH_PERSISTENCE_KEY,
+								network_graph.encode(),
+							)
+							.await
+						{
+							log_error!(logger, "Error: Failed to persist network graph, check your disk and permissions {}",e);
+						}
 
-					Ok(())
-				};
+						Ok(())
+					};
 
-				// TODO: Once our MSRV is 1.68 we should be able to drop the Box
-				futures.set_b(Box::pin(fut));
+					// TODO: Once our MSRV is 1.68 we should be able to drop the Box
+					futures.set_b(Box::pin(fut));
+				}
 
 				have_pruned = true;
 			}
@@ -1412,15 +1511,17 @@ where
 			)
 			.await?;
 	}
-	if let Some(network_graph) = gossip_sync.network_graph() {
-		kv_store
-			.write(
-				NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
-				NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
-				NETWORK_GRAPH_PERSISTENCE_KEY,
-				network_graph.encode(),
-			)
-			.await?;
+	if options.persist_network_graph {
+		if let Some(network_graph) = gossip_sync.network_graph() {
+			kv_store
+				.write(
+					NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+					NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+					NETWORK_GRAPH_PERSISTENCE_KEY,
+					network_graph.encode(),
+				)
+				.await?;
+		}
 	}
 	Ok(())
 }
@@ -2190,7 +2291,9 @@ mod tests {
 	struct Persister {
 		graph_error: Option<(std::io::ErrorKind, &'static str)>,
 		graph_persistence_notifier: Option<SyncSender<()>>,
+		graph_writes: Arc<core::sync::atomic::AtomicUsize>,
 		manager_error: Option<(std::io::ErrorKind, &'static str)>,
+		manager_writes: Arc<core::sync::atomic::AtomicUsize>,
 		scorer_error: Option<(std::io::ErrorKind, &'static str)>,
 		kv_store: FilesystemStore,
 	}
@@ -2201,7 +2304,9 @@ mod tests {
 			Self {
 				graph_error: None,
 				graph_persistence_notifier: None,
+				graph_writes: Arc::new(core::sync::atomic::AtomicUsize::new(0)),
 				manager_error: None,
+				manager_writes: Arc::new(core::sync::atomic::AtomicUsize::new(0)),
 				scorer_error: None,
 				kv_store,
 			}
@@ -2242,6 +2347,7 @@ mod tests {
 				&& secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
 				&& key == CHANNEL_MANAGER_PERSISTENCE_KEY
 			{
+				self.manager_writes.fetch_add(1, Ordering::SeqCst);
 				if let Some((error, message)) = self.manager_error {
 					return Err(std::io::Error::new(error, message).into());
 				}
@@ -2251,6 +2357,7 @@ mod tests {
 				&& secondary_namespace == NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE
 				&& key == NETWORK_GRAPH_PERSISTENCE_KEY
 			{
+				self.graph_writes.fetch_add(1, Ordering::SeqCst);
 				if let Some(sender) = &self.graph_persistence_notifier {
 					match sender.send(()) {
 						Ok(()) => {},
@@ -3959,5 +4066,254 @@ mod tests {
 
 		exit_sender.send(()).unwrap();
 		bp_future.await.unwrap().unwrap();
+	}
+
+	#[tokio::test]
+	#[cfg(not(c_bindings))]
+	async fn test_persist_network_graph_enabled_async() {
+		assert!(super::BackgroundProcessorOptions::default().persist_network_graph);
+
+		let (_, nodes) = create_nodes(1, "test_persist_network_graph_enabled_async");
+		let now_secs: u64 = 1_700_000_000;
+		let make_node_id = |id: u8| {
+			let mut bytes = [0u8; 33];
+			bytes[0] = 2;
+			bytes[32] = id;
+			lightning::routing::gossip::NodeId::from_slice(&bytes).unwrap()
+		};
+		let stale_scid = 1_001;
+		let fresh_scid = 1_002;
+		nodes[0]
+			.network_graph
+			.add_channel_from_partial_announcement(
+				stale_scid,
+				None,
+				100,
+				ChannelFeatures::empty(),
+				make_node_id(1),
+				make_node_id(2),
+			)
+			.unwrap();
+		nodes[0]
+			.network_graph
+			.add_channel_from_partial_announcement(
+				fresh_scid,
+				None,
+				now_secs - 60,
+				ChannelFeatures::empty(),
+				make_node_id(2),
+				make_node_id(3),
+			)
+			.unwrap();
+
+		let store_sync = Arc::new(Persister::new(nodes[0].kv_store.get_data_dir()));
+		let graph_writes = Arc::clone(&store_sync.graph_writes);
+		let manager_writes = Arc::clone(&store_sync.manager_writes);
+		let kv_store = KVStoreSyncWrapper(Arc::clone(&store_sync));
+
+		let (exit_sender, exit_receiver) = tokio::sync::watch::channel(());
+		let bp_future = super::process_events_async_with_options(
+			kv_store,
+			|_: Event| async { Ok(()) },
+			Arc::clone(&nodes[0].chain_monitor),
+			Arc::clone(&nodes[0].node),
+			crate::NO_ONION_MESSENGER,
+			nodes[0].p2p_gossip_sync(),
+			Arc::clone(&nodes[0].peer_manager),
+			crate::NO_LIQUIDITY_MANAGER,
+			Some(nodes[0].sweeper.sweeper_async()),
+			Arc::clone(&nodes[0].logger),
+			Some(Arc::clone(&nodes[0].scorer)),
+			move |dur: Duration| {
+				let mut exit_receiver = exit_receiver.clone();
+				Box::pin(async move {
+					tokio::select! {
+						_ = tokio::time::sleep(dur) => false,
+						_ = exit_receiver.changed() => true,
+					}
+				})
+			},
+			false,
+			move || Some(Duration::from_secs(now_secs)),
+			super::BackgroundProcessorOptions { persist_network_graph: true },
+		);
+
+		let network_graph = Arc::clone(&nodes[0].network_graph);
+		let graph_writes_poll = Arc::clone(&graph_writes);
+		let driver = async move {
+			let deadline = tokio::time::Instant::now() + super::FIRST_NETWORK_PRUNE_TIMER * 5;
+			loop {
+				let pruned = !network_graph.read_only().channels().contains_key(&stale_scid);
+				if pruned && graph_writes_poll.load(Ordering::SeqCst) >= 1 {
+					break;
+				}
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"timed out waiting for prune and network_graph persistence"
+				);
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+			assert!(network_graph.read_only().channels().contains_key(&fresh_scid));
+			exit_sender.send(()).unwrap();
+		};
+
+		let (bp_res, ()) = tokio::join!(bp_future, driver);
+		bp_res.unwrap();
+
+		assert!(
+			graph_writes.load(Ordering::SeqCst) >= 2,
+			"expected network_graph writes on both prune and shutdown, got {}",
+			graph_writes.load(Ordering::SeqCst)
+		);
+		assert!(manager_writes.load(Ordering::SeqCst) >= 1);
+		assert!(store_sync
+			.read(
+				NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+				NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+				NETWORK_GRAPH_PERSISTENCE_KEY,
+			)
+			.is_ok());
+	}
+
+	#[tokio::test]
+	#[cfg(not(c_bindings))]
+	async fn test_persist_network_graph_disabled_async() {
+		let (_, nodes) = create_nodes(1, "test_persist_network_graph_disabled_async");
+		let now_secs: u64 = 1_700_000_000;
+		let make_node_id = |id: u8| {
+			let mut bytes = [0u8; 33];
+			bytes[0] = 2;
+			bytes[32] = id;
+			lightning::routing::gossip::NodeId::from_slice(&bytes).unwrap()
+		};
+		let stale_scid = 2_001;
+		let failed_scid = 2_002;
+		let healthy_scid = 2_003;
+		nodes[0]
+			.network_graph
+			.add_channel_from_partial_announcement(
+				stale_scid,
+				None,
+				100,
+				ChannelFeatures::empty(),
+				make_node_id(1),
+				make_node_id(2),
+			)
+			.unwrap();
+		nodes[0]
+			.network_graph
+			.add_channel_from_partial_announcement(
+				failed_scid,
+				None,
+				now_secs - 60,
+				ChannelFeatures::empty(),
+				make_node_id(2),
+				make_node_id(3),
+			)
+			.unwrap();
+		nodes[0]
+			.network_graph
+			.add_channel_from_partial_announcement(
+				healthy_scid,
+				None,
+				now_secs - 60,
+				ChannelFeatures::empty(),
+				make_node_id(3),
+				make_node_id(4),
+			)
+			.unwrap();
+
+		let store_sync = Arc::new(Persister::new(nodes[0].kv_store.get_data_dir()));
+		let graph_writes = Arc::clone(&store_sync.graph_writes);
+		let manager_writes = Arc::clone(&store_sync.manager_writes);
+		let kv_store = KVStoreSyncWrapper(Arc::clone(&store_sync));
+
+		let (exit_sender, exit_receiver) = tokio::sync::watch::channel(());
+		let bp_future = super::process_events_async_with_options(
+			kv_store,
+			|_: Event| async { Ok(()) },
+			Arc::clone(&nodes[0].chain_monitor),
+			Arc::clone(&nodes[0].node),
+			crate::NO_ONION_MESSENGER,
+			nodes[0].p2p_gossip_sync(),
+			Arc::clone(&nodes[0].peer_manager),
+			crate::NO_LIQUIDITY_MANAGER,
+			Some(nodes[0].sweeper.sweeper_async()),
+			Arc::clone(&nodes[0].logger),
+			Some(Arc::clone(&nodes[0].scorer)),
+			move |dur: Duration| {
+				let mut exit_receiver = exit_receiver.clone();
+				Box::pin(async move {
+					tokio::select! {
+						_ = tokio::time::sleep(dur) => false,
+						_ = exit_receiver.changed() => true,
+					}
+				})
+			},
+			false,
+			move || Some(Duration::from_secs(now_secs)),
+			super::BackgroundProcessorOptions { persist_network_graph: false },
+		);
+
+		let network_graph = Arc::clone(&nodes[0].network_graph);
+		let node = Arc::clone(&nodes[0].node);
+		let driver = async move {
+			node.push_pending_event(Event::PaymentPathFailed {
+				payment_id: None,
+				payment_hash: PaymentHash([7; 32]),
+				payment_failed_permanently: false,
+				failure: PathFailure::OnPath {
+					network_update: Some(
+						lightning::routing::gossip::NetworkUpdate::ChannelFailure {
+							short_channel_id: failed_scid,
+							is_permanent: true,
+						},
+					),
+				},
+				path: Path { hops: Vec::new(), blinded_tail: None },
+				short_channel_id: None,
+				error_code: None,
+				error_data: None,
+				hold_times: Vec::new(),
+			});
+
+			let deadline = tokio::time::Instant::now() + super::FIRST_NETWORK_PRUNE_TIMER * 5;
+			loop {
+				let (stale_pruned, failed_removed, healthy_present) = {
+					let ro = network_graph.read_only();
+					(
+						!ro.channels().contains_key(&stale_scid),
+						!ro.channels().contains_key(&failed_scid),
+						ro.channels().contains_key(&healthy_scid),
+					)
+				};
+				if stale_pruned && failed_removed {
+					assert!(healthy_present);
+					break;
+				}
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"timed out waiting for stale prune ({}) and failed-payment removal ({})",
+					stale_pruned,
+					failed_removed
+				);
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+			exit_sender.send(()).unwrap();
+		};
+
+		let (bp_res, ()) = tokio::join!(bp_future, driver);
+		bp_res.unwrap();
+
+		assert_eq!(graph_writes.load(Ordering::SeqCst), 0);
+		assert!(manager_writes.load(Ordering::SeqCst) >= 1);
+		let read_err = store_sync
+			.read(
+				NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+				NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+				NETWORK_GRAPH_PERSISTENCE_KEY,
+			)
+			.unwrap_err();
+		assert_eq!(read_err.kind(), lightning::io::ErrorKind::NotFound);
 	}
 }
