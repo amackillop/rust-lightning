@@ -172,6 +172,24 @@ impl<K: Clone + Hash + Ord, V> IndexedMap<K, V> {
 	pub fn is_empty(&self) -> bool {
 		self.map.is_empty()
 	}
+
+	/// Removes all entries from the map while keeping allocated memory for both the hash table and
+	/// the sorted key index.
+	pub fn clear(&mut self) {
+		self.map.clear();
+		self.keys.clear();
+		self.keys_sorted = true;
+	}
+
+	#[cfg(test)]
+	pub(crate) fn capacity(&self) -> usize {
+		self.map.capacity()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn keys_capacity(&self) -> usize {
+		self.keys.capacity()
+	}
 }
 
 impl<K: Hash + Ord + PartialEq, V: PartialEq> PartialEq for IndexedMap<K, V> {
@@ -263,5 +281,167 @@ impl<'a, K: Hash + Ord, V> OccupiedEntry<'a, K, V> {
 	/// this entry.
 	pub fn into_mut(self) -> &'a mut V {
 		self.underlying_entry.into_mut()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::IndexedMap;
+
+	#[test]
+	fn clear_preserves_capacity_and_sorts_after_refill() {
+		let mut map = IndexedMap::<u64, u32>::with_capacity(64);
+		let initial_cap = map.capacity();
+		let initial_keys_cap = map.keys_capacity();
+		assert_eq!(initial_keys_cap, 64);
+
+		map.insert(30, 3);
+		map.insert(10, 1);
+		map.insert(20, 2);
+		assert_eq!(map.len(), 3);
+		assert!(!map.is_empty());
+		let ordered: Vec<(u64, u32)> = map.range(..).map(|(k, v)| (*k, *v)).collect();
+		assert_eq!(ordered, vec![(10, 1), (20, 2), (30, 3)]);
+
+		map.clear();
+		assert_eq!(map.len(), 0);
+		assert!(map.is_empty());
+		assert_eq!(map.capacity(), initial_cap);
+		assert_eq!(map.keys_capacity(), initial_keys_cap);
+
+		map.insert(50, 5);
+		map.insert(5, 0);
+		map.insert(25, 4);
+		let refilled: Vec<(u64, u32)> = map.range(..).map(|(k, v)| (*k, *v)).collect();
+		assert_eq!(refilled, vec![(5, 0), (25, 4), (50, 5)]);
+		assert_eq!(map.capacity(), initial_cap);
+		assert_eq!(map.keys_capacity(), initial_keys_cap);
+	}
+
+	#[test]
+	fn tombstone_proof_churn_channels() {
+		const RESERVED: usize = 28_673;
+		const MAX_CAPACITY: usize = 57_344;
+		const SAFE_LIVE: u64 = 28_671;
+		const REPLACEMENTS: u64 = 1_000_000;
+
+		let mut map = IndexedMap::<u64, u64>::with_capacity(RESERVED);
+		assert_eq!(map.capacity(), MAX_CAPACITY);
+		assert_eq!(map.keys_capacity(), RESERVED);
+
+		for k in 0..SAFE_LIVE {
+			assert!(map.insert(k, k).is_none());
+		}
+
+		let mut prev_cap = map.capacity();
+		let mut rebounds = 0usize;
+		for step in 0..REPLACEMENTS {
+			assert!(map.remove(&step).is_some());
+			assert!(map.insert(SAFE_LIVE + step, SAFE_LIVE + step).is_none());
+			let cap = map.capacity();
+			assert!(
+				cap <= MAX_CAPACITY,
+				"channel map doubled at step {}: capacity {} > {}",
+				step,
+				cap,
+				MAX_CAPACITY
+			);
+			assert_eq!(map.keys_capacity(), RESERVED);
+			if cap > prev_cap + 1 {
+				rebounds += 1;
+			}
+			prev_cap = cap;
+		}
+		assert!(rebounds > 0, "expected at least one in-place rehash capacity rebound");
+
+		// Exact boundary control: 28,673 live items exceed half of 57,344 so hashbrown doubles.
+		const CONTROL_LIVE: u64 = 28_673;
+		let mut ctrl = IndexedMap::<u64, u64>::with_capacity(RESERVED);
+		for k in 0..CONTROL_LIVE {
+			assert!(ctrl.insert(k, k).is_none());
+		}
+		let mut max_cap = ctrl.capacity();
+		for step in 0..REPLACEMENTS {
+			assert!(ctrl.remove(&step).is_some());
+			assert!(ctrl.insert(CONTROL_LIVE + step, CONTROL_LIVE + step).is_none());
+			max_cap = max_cap.max(ctrl.capacity());
+			if max_cap > MAX_CAPACITY {
+				break;
+			}
+		}
+		assert!(
+			max_cap > MAX_CAPACITY,
+			"expected boundary control at {} live to double past {}, got {}",
+			CONTROL_LIVE,
+			MAX_CAPACITY,
+			max_cap
+		);
+	}
+
+	#[test]
+	fn tombstone_proof_churn_nodes() {
+		const RESERVED: usize = 8_000;
+		const MAX_CAPACITY: usize = 14_336;
+		const SAFE_LIVE: u32 = 7_167;
+		const REPLACEMENTS: u32 = 200_000;
+
+		let make_key = |id: u32| -> [u8; 33] {
+			let mut key = [0u8; 33];
+			key[0] = 2;
+			key[1..5].copy_from_slice(&id.to_be_bytes());
+			key
+		};
+
+		let mut map = IndexedMap::<[u8; 33], u32>::with_capacity(RESERVED);
+		assert_eq!(map.capacity(), MAX_CAPACITY);
+		assert_eq!(map.keys_capacity(), RESERVED);
+
+		for k in 0..SAFE_LIVE {
+			assert!(map.insert(make_key(k), k).is_none());
+		}
+
+		let mut prev_cap = map.capacity();
+		let mut rebounds = 0usize;
+		for step in 0..REPLACEMENTS {
+			assert!(map.remove(&make_key(step)).is_some());
+			assert!(map.insert(make_key(SAFE_LIVE + step), SAFE_LIVE + step).is_none());
+			let cap = map.capacity();
+			assert!(
+				cap <= MAX_CAPACITY,
+				"node map doubled at step {}: capacity {} > {}",
+				step,
+				cap,
+				MAX_CAPACITY
+			);
+			assert_eq!(map.keys_capacity(), RESERVED);
+			if cap > prev_cap + 1 {
+				rebounds += 1;
+			}
+			prev_cap = cap;
+		}
+		assert!(rebounds > 0, "expected at least one in-place rehash capacity rebound");
+
+		// Exact boundary control: 7,169 live items exceed half of 14,336 so hashbrown doubles.
+		const CONTROL_LIVE: u32 = 7_169;
+		let mut ctrl = IndexedMap::<[u8; 33], u32>::with_capacity(RESERVED);
+		for k in 0..CONTROL_LIVE {
+			assert!(ctrl.insert(make_key(k), k).is_none());
+		}
+		let mut max_cap = ctrl.capacity();
+		for step in 0..REPLACEMENTS {
+			assert!(ctrl.remove(&make_key(step)).is_some());
+			assert!(ctrl.insert(make_key(CONTROL_LIVE + step), CONTROL_LIVE + step).is_none());
+			max_cap = max_cap.max(ctrl.capacity());
+			if max_cap > MAX_CAPACITY {
+				break;
+			}
+		}
+		assert!(
+			max_cap > MAX_CAPACITY,
+			"expected boundary control at {} live to double past {}, got {}",
+			CONTROL_LIVE,
+			MAX_CAPACITY,
+			max_cap
+		);
 	}
 }

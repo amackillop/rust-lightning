@@ -183,6 +183,27 @@ impl FromStr for NodeId {
 	}
 }
 
+/// Error returned by [`NetworkGraph::add_channel_from_partial_announcement_with_bounds`].
+#[derive(Clone, Debug)]
+pub enum BoundedAnnouncementError {
+	/// Standard gossip validation error (for example a duplicate channel or self-channel).
+	Lightning(LightningError),
+	/// Inserting this channel would exceed `max_channels`.
+	TooManyChannels {
+		/// Resulting live channel count that would exceed `max`.
+		count: u32,
+		/// Configured maximum number of live channels.
+		max: u32,
+	},
+	/// Inserting this channel's new endpoint(s) would exceed `max_nodes`.
+	TooManyNodes {
+		/// Resulting live node count that would exceed `max`.
+		count: u32,
+		/// Configured maximum number of live nodes.
+		max: u32,
+	},
+}
+
 /// Represents the network as nodes and channels between them
 pub struct NetworkGraph<L: Logger> {
 	secp_ctx: Secp256k1<secp256k1::VerifyOnly>,
@@ -1884,6 +1905,39 @@ impl<L: Logger> NetworkGraph<L> {
 			.replace(last_rapid_gossip_sync_timestamp);
 	}
 
+	/// Removes all channels, nodes, removal tracking, and the last rapid gossip sync timestamp
+	/// while preserving the allocated capacity of the underlying `channels` and `nodes` maps.
+	///
+	/// Does not touch pending asynchronous [`UtxoLookup`] checks; intended for Rapid Gossip Sync
+	/// and callers without in-flight async UTXO validations.
+	pub fn clear(&self) {
+		// Lock order matches `node_failed_permanent`: channels -> nodes -> removed_channels ->
+		// removed_nodes -> removed_node_counters -> last_rapid_gossip_sync_timestamp.
+		let mut channels = self.channels.write().unwrap();
+		let mut nodes = self.nodes.write().unwrap();
+		let mut removed_channels = self.removed_channels.lock().unwrap();
+		let mut removed_nodes = self.removed_nodes.lock().unwrap();
+		let mut removed_node_counters = self.removed_node_counters.lock().unwrap();
+		let mut last_rapid_gossip_sync_timestamp =
+			self.last_rapid_gossip_sync_timestamp.lock().unwrap();
+
+		channels.clear();
+		nodes.clear();
+		removed_channels.clear();
+		removed_nodes.clear();
+		removed_node_counters.clear();
+		self.next_node_counter.store(0, Ordering::Release);
+		*last_rapid_gossip_sync_timestamp = None;
+
+		core::mem::drop(last_rapid_gossip_sync_timestamp);
+		core::mem::drop(removed_node_counters);
+		core::mem::drop(removed_nodes);
+		core::mem::drop(removed_channels);
+		core::mem::drop(nodes);
+		core::mem::drop(channels);
+		self.test_node_counter_consistency();
+	}
+
 	/// Clears the `NodeAnnouncementInfo` field for all nodes in the `NetworkGraph` for testing
 	/// purposes.
 	#[cfg(test)]
@@ -2057,14 +2111,97 @@ impl<L: Logger> NetworkGraph<L> {
 		self.add_channel_between_nodes(short_channel_id, channel_info, None)
 	}
 
+	/// Update channel from partial announcement data received via rapid gossip sync, enforcing
+	/// optional live channel and node count caps atomically under the graph write locks.
+	///
+	/// Existing duplicate channels still return [`ErrorAction::IgnoreDuplicateGossip`] even when
+	/// the graph is at `max_channels` or `max_nodes`.
+	pub fn add_channel_from_partial_announcement_with_bounds(
+		&self, short_channel_id: u64, capacity_sats: Option<u64>, timestamp: u64,
+		features: ChannelFeatures, node_id_1: NodeId, node_id_2: NodeId, max_channels: Option<u32>,
+		max_nodes: Option<u32>,
+	) -> Result<(), BoundedAnnouncementError> {
+		if node_id_1 == node_id_2 {
+			return Err(BoundedAnnouncementError::Lightning(LightningError {
+				err: "Channel announcement node had a channel with itself".to_owned(),
+				action: ErrorAction::IgnoreError,
+			}));
+		}
+
+		let channel_info = ChannelInfo {
+			features,
+			node_one: node_id_1,
+			one_to_two: None,
+			node_two: node_id_2,
+			two_to_one: None,
+			capacity_sats,
+			announcement_message: None,
+			announcement_received_time: timestamp,
+			node_one_counter: u32::MAX,
+			node_two_counter: u32::MAX,
+		};
+
+		self.add_channel_between_nodes_bounded(
+			short_channel_id,
+			channel_info,
+			None,
+			max_channels,
+			max_nodes,
+		)
+	}
+
 	fn add_channel_between_nodes(
 		&self, short_channel_id: u64, channel_info: ChannelInfo, utxo_value: Option<Amount>,
 	) -> Result<(), LightningError> {
+		self.add_channel_between_nodes_bounded(
+			short_channel_id,
+			channel_info,
+			utxo_value,
+			None,
+			None,
+		)
+		.map_err(|err| match err {
+			BoundedAnnouncementError::Lightning(e) => e,
+			BoundedAnnouncementError::TooManyChannels { .. }
+			| BoundedAnnouncementError::TooManyNodes { .. } => LightningError {
+				err: "Unexpected bound error".to_owned(),
+				action: ErrorAction::IgnoreError,
+			},
+		})
+	}
+
+	fn add_channel_between_nodes_bounded(
+		&self, short_channel_id: u64, channel_info: ChannelInfo, utxo_value: Option<Amount>,
+		max_channels: Option<u32>, max_nodes: Option<u32>,
+	) -> Result<(), BoundedAnnouncementError> {
 		let mut channels = self.channels.write().unwrap();
 		let mut nodes = self.nodes.write().unwrap();
 
 		let node_id_a = channel_info.node_one.clone();
 		let node_id_b = channel_info.node_two.clone();
+
+		if !channels.contains_key(&short_channel_id) {
+			if let Some(max_c) = max_channels {
+				let next_channels = channels.len().saturating_add(1);
+				if next_channels > max_c as usize {
+					return Err(BoundedAnnouncementError::TooManyChannels {
+						count: u32::try_from(next_channels).unwrap_or(u32::MAX),
+						max: max_c,
+					});
+				}
+			}
+			if let Some(max_n) = max_nodes {
+				let new_nodes = usize::from(!nodes.contains_key(&node_id_a))
+					+ usize::from(node_id_b != node_id_a && !nodes.contains_key(&node_id_b));
+				let next_nodes = nodes.len().saturating_add(new_nodes);
+				if next_nodes > max_n as usize {
+					return Err(BoundedAnnouncementError::TooManyNodes {
+						count: u32::try_from(next_nodes).unwrap_or(u32::MAX),
+						max: max_n,
+					});
+				}
+			}
+		}
 
 		log_gossip!(
 			self.logger,
@@ -2092,10 +2229,10 @@ impl<L: Logger> NetworkGraph<L> {
 					*entry.get_mut() = channel_info;
 					entry.into_mut()
 				} else {
-					return Err(LightningError {
+					return Err(BoundedAnnouncementError::Lightning(LightningError {
 						err: "Already have knowledge of channel".to_owned(),
 						action: ErrorAction::IgnoreDuplicateGossip,
-					});
+					}));
 				}
 			},
 			IndexedMapEntry::Vacant(entry) => entry.insert(channel_info),
@@ -2754,23 +2891,25 @@ pub(crate) mod tests {
 	use crate::ln::channelmanager;
 	use crate::ln::msgs::{BaseMessageHandler, MessageSendEvent, SocketAddress};
 	use crate::ln::msgs::{
-		ChannelAnnouncement, ChannelUpdate, NodeAnnouncement, QueryChannelRange,
+		ChannelAnnouncement, ChannelUpdate, ErrorAction, NodeAnnouncement, QueryChannelRange,
 		QueryShortChannelIds, ReplyChannelRange, RoutingMessageHandler,
 		UnsignedChannelAnnouncement, UnsignedChannelUpdate, UnsignedNodeAnnouncement,
 		MAX_VALUE_MSAT,
 	};
 	use crate::routing::gossip::{
-		ChannelInfo, ChannelUpdateInfo, NetworkGraph, NetworkUpdate, NodeAlias,
-		NodeAnnouncementInfo, NodeId, NodeInfo, P2PGossipSync, RoutingFees,
+		BoundedAnnouncementError, ChannelInfo, ChannelUpdateInfo, NetworkGraph, NetworkUpdate,
+		NodeAlias, NodeAnnouncementInfo, NodeId, NodeInfo, P2PGossipSync, RoutingFees,
 		MAX_EXCESS_BYTES_FOR_RELAY,
 	};
 	use crate::routing::utxo::{UtxoLookupError, UtxoResult};
+	use crate::types::features::ChannelFeatures;
 	#[cfg(feature = "std")]
 	use crate::types::features::InitFeatures;
 	use crate::util::config::UserConfig;
 	use crate::util::scid_utils::scid_from_parts;
 	use crate::util::ser::{Hostname, LengthReadable, Readable, ReadableArgs, Writeable};
 	use crate::util::test_utils;
+	use core::sync::atomic::Ordering;
 
 	use super::STALE_CHANNEL_UPDATE_AGE_LIMIT_SECS;
 	use crate::routing::gossip::REMOVED_ENTRIES_TRACKING_AGE_LIMIT_SECS;
@@ -4566,6 +4705,229 @@ pub(crate) mod tests {
 		);
 		gossip_sync.handle_node_announcement(Some(node_1_pubkey), &announcement).unwrap();
 		assert!(!network_graph.read_only().node(&node_1_id).unwrap().is_tor_only());
+	}
+
+	#[test]
+	fn bounded_partial_announcement_enforces_channel_and_node_caps() {
+		let logger = Arc::new(test_utils::TestLogger::new());
+		let network_graph = NetworkGraph::with_capacity(Network::Bitcoin, logger, 10, 10);
+
+		let make_node_id = |idx: u32| -> NodeId {
+			let mut bytes = [0u8; 33];
+			bytes[0] = 2;
+			bytes[1..5].copy_from_slice(&idx.to_be_bytes());
+			NodeId::from_slice(&bytes).unwrap()
+		};
+
+		let n0 = make_node_id(1);
+		let n1 = make_node_id(2);
+		let n2 = make_node_id(3);
+		let n3 = make_node_id(4);
+		let n4 = make_node_id(5);
+
+		match network_graph.add_channel_from_partial_announcement_with_bounds(
+			100,
+			None,
+			1_000,
+			ChannelFeatures::empty(),
+			n0,
+			n0,
+			Some(2),
+			Some(3),
+		) {
+			Err(BoundedAnnouncementError::Lightning(err)) => {
+				assert_eq!(err.action, ErrorAction::IgnoreError);
+			},
+			other => panic!("unexpected result for self-channel: {:?}", other),
+		}
+		assert_eq!(network_graph.read_only().channels().len(), 0);
+		assert_eq!(network_graph.read_only().nodes().len(), 0);
+
+		network_graph
+			.add_channel_from_partial_announcement_with_bounds(
+				101,
+				Some(10_000),
+				1_000,
+				ChannelFeatures::empty(),
+				n0,
+				n1,
+				Some(2),
+				Some(3),
+			)
+			.unwrap();
+		network_graph
+			.add_channel_from_partial_announcement_with_bounds(
+				102,
+				Some(20_000),
+				1_000,
+				ChannelFeatures::empty(),
+				n1,
+				n2,
+				Some(2),
+				Some(3),
+			)
+			.unwrap();
+		assert_eq!(network_graph.read_only().channels().len(), 2);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+
+		match network_graph.add_channel_from_partial_announcement_with_bounds(
+			101,
+			Some(10_000),
+			1_000,
+			ChannelFeatures::empty(),
+			n0,
+			n1,
+			Some(2),
+			Some(3),
+		) {
+			Err(BoundedAnnouncementError::Lightning(err)) => {
+				assert_eq!(err.action, ErrorAction::IgnoreDuplicateGossip);
+			},
+			other => panic!("expected duplicate gossip error at cap, got {:?}", other),
+		}
+		assert_eq!(network_graph.read_only().channels().len(), 2);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+
+		match network_graph.add_channel_from_partial_announcement_with_bounds(
+			103,
+			None,
+			1_000,
+			ChannelFeatures::empty(),
+			n0,
+			n2,
+			Some(2),
+			Some(3),
+		) {
+			Err(BoundedAnnouncementError::TooManyChannels { count: 3, max: 2 }) => {},
+			other => panic!("expected TooManyChannels, got {:?}", other),
+		}
+		assert_eq!(network_graph.read_only().channels().len(), 2);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+
+		match network_graph.add_channel_from_partial_announcement_with_bounds(
+			103,
+			None,
+			1_000,
+			ChannelFeatures::empty(),
+			n0,
+			n3,
+			Some(3),
+			Some(3),
+		) {
+			Err(BoundedAnnouncementError::TooManyNodes { count: 4, max: 3 }) => {},
+			other => panic!("expected TooManyNodes(4, 3), got {:?}", other),
+		}
+		assert_eq!(network_graph.read_only().channels().len(), 2);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+
+		match network_graph.add_channel_from_partial_announcement_with_bounds(
+			103,
+			None,
+			1_000,
+			ChannelFeatures::empty(),
+			n3,
+			n4,
+			Some(3),
+			Some(3),
+		) {
+			Err(BoundedAnnouncementError::TooManyNodes { count: 5, max: 3 }) => {},
+			other => panic!("expected TooManyNodes(5, 3), got {:?}", other),
+		}
+		assert_eq!(network_graph.read_only().channels().len(), 2);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+
+		network_graph
+			.add_channel_from_partial_announcement_with_bounds(
+				103,
+				None,
+				1_000,
+				ChannelFeatures::empty(),
+				n0,
+				n2,
+				Some(3),
+				Some(3),
+			)
+			.unwrap();
+		assert_eq!(network_graph.read_only().channels().len(), 3);
+		assert_eq!(network_graph.read_only().nodes().len(), 3);
+	}
+
+	#[test]
+	fn network_graph_churn_clear_and_refill() {
+		let logger = Arc::new(test_utils::TestLogger::new());
+		let secp_ctx = Secp256k1::new();
+		let graph = NetworkGraph::with_capacity(Network::Bitcoin, logger, 100, 200);
+
+		let initial_chan_cap = graph.channels.read().unwrap().capacity();
+		let initial_chan_keys_cap = graph.channels.read().unwrap().keys_capacity();
+		let initial_node_cap = graph.nodes.read().unwrap().capacity();
+		let initial_node_keys_cap = graph.nodes.read().unwrap().keys_capacity();
+		assert_eq!(initial_chan_keys_cap, 200);
+		assert_eq!(initial_node_keys_cap, 100);
+
+		let pubkeys: Vec<PublicKey> = (1u32..=80)
+			.map(|i| {
+				let mut sk_bytes = [0u8; 32];
+				sk_bytes[28..32].copy_from_slice(&i.to_be_bytes());
+				let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+				PublicKey::from_secret_key(&secp_ctx, &sk)
+			})
+			.collect();
+		let node_ids: Vec<NodeId> = pubkeys.iter().map(NodeId::from_pubkey).collect();
+
+		let populate = |scid_base: u64| {
+			for i in 0..150usize {
+				let a = node_ids[i % node_ids.len()];
+				let b = node_ids[(i + 1 + i / node_ids.len()) % node_ids.len()];
+				graph
+					.add_channel_from_partial_announcement_with_bounds(
+						scid_base + i as u64,
+						Some(100_000),
+						1_000_000,
+						ChannelFeatures::empty(),
+						a,
+						b,
+						Some(200),
+						Some(100),
+					)
+					.unwrap();
+			}
+		};
+
+		populate(1_000);
+		graph.set_last_rapid_gossip_sync_timestamp(1_700_000_000);
+		assert_eq!(graph.read_only().channels().len(), 150);
+		assert_eq!(graph.read_only().nodes().len(), 80);
+
+		graph.channel_failed_permanent(1_000);
+		graph.node_failed_permanent(&pubkeys[10]);
+		assert!(!graph.removed_channels.lock().unwrap().is_empty());
+		assert!(!graph.removed_nodes.lock().unwrap().is_empty());
+		assert!(!graph.removed_node_counters.lock().unwrap().is_empty());
+		graph.test_node_counter_consistency();
+
+		graph.clear();
+
+		assert_eq!(graph.read_only().channels().len(), 0);
+		assert_eq!(graph.read_only().nodes().len(), 0);
+		assert!(graph.removed_channels.lock().unwrap().is_empty());
+		assert!(graph.removed_nodes.lock().unwrap().is_empty());
+		assert!(graph.removed_node_counters.lock().unwrap().is_empty());
+		assert_eq!(graph.next_node_counter.load(Ordering::Acquire), 0);
+		assert_eq!(graph.get_last_rapid_gossip_sync_timestamp(), None);
+		assert_eq!(graph.channels.read().unwrap().capacity(), initial_chan_cap);
+		assert_eq!(graph.channels.read().unwrap().keys_capacity(), initial_chan_keys_cap);
+		assert_eq!(graph.nodes.read().unwrap().capacity(), initial_node_cap);
+		assert_eq!(graph.nodes.read().unwrap().keys_capacity(), initial_node_keys_cap);
+
+		populate(2_000);
+		assert_eq!(graph.read_only().channels().len(), 150);
+		assert_eq!(graph.read_only().nodes().len(), 80);
+		assert_eq!(graph.channels.read().unwrap().capacity(), initial_chan_cap);
+		assert_eq!(graph.channels.read().unwrap().keys_capacity(), initial_chan_keys_cap);
+		assert_eq!(graph.nodes.read().unwrap().capacity(), initial_node_cap);
+		assert_eq!(graph.nodes.read().unwrap().keys_capacity(), initial_node_keys_cap);
+		graph.test_node_counter_consistency();
 	}
 }
 
