@@ -29,7 +29,7 @@ use crate::chain::chaininterface::{
 use crate::chain::channelmonitor::{
 	ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY,
 };
-use crate::chain::package::{PackageSolvingData, PackageTemplate};
+use crate::chain::package::{HolderFundingOutput, PackageSolvingData, PackageTemplate};
 use crate::chain::transaction::MaybeSignedTransaction;
 use crate::chain::ClaimId;
 use crate::ln::chan_utils::{
@@ -751,6 +751,26 @@ impl<ChannelSigner: EcdsaChannelSigner> OnchainTxHandler<ChannelSigner> {
 			})
 		}
 		None
+	}
+
+	/// Returns the commitment transaction of the open claim on a funding output, preferring the
+	/// claim on `funding_outpoint`.
+	pub(super) fn claimed_holder_commitment<'a>(
+		&'a self, funding_outpoint: &BitcoinOutPoint,
+	) -> Option<(&'a HolderCommitmentTransaction, &'a HolderFundingOutput)> {
+		let claims = self.pending_claim_requests.values().flat_map(|package| {
+			package.outpoints_and_inputs().filter_map(|(outpoint, solving_data)| match solving_data
+			{
+				PackageSolvingData::HolderFundingOutput(output) => Some((outpoint, output)),
+				_ => None,
+			})
+		});
+		// A splice locked after the claim was opened leaves the claim on the previous funding.
+		let (_, output) =
+			claims.max_by_key(|(outpoint, _)| (*outpoint == funding_outpoint, **outpoint))?;
+		let commitment_tx =
+			output.commitment_tx.as_ref().unwrap_or(self.current_holder_commitment_tx());
+		Some((commitment_tx, output))
 	}
 
 	/// See [`ChannelMonitor::open_bump_claims`].

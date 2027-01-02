@@ -13,6 +13,7 @@
 
 use bitcoin::amount::Amount;
 use bitcoin::constants::WITNESS_SCALE_FACTOR;
+use bitcoin::ecdsa::Signature as BitcoinSignature;
 use bitcoin::hash_types::Txid;
 use bitcoin::locktime::absolute::LockTime;
 use bitcoin::script::{Script, ScriptBuf};
@@ -676,6 +677,22 @@ impl HolderFundingOutput {
 			commitment_tx: Some(commitment_tx),
 			channel_parameters: Some(channel_parameters),
 		}
+	}
+
+	/// The weight of `commitment_tx` once signed, assuming a holder signature of maximal length.
+	pub(crate) fn max_signed_commitment_weight_wu(
+		&self, commitment_tx: &HolderCommitmentTransaction,
+	) -> u64 {
+		// A low-S DER signature is at most 71 bytes, plus the sighash type.
+		const MAX_SIGNATURE_LEN: usize = 72;
+		let mut tx = commitment_tx.trust().built_transaction().transaction.clone();
+		let witness = &mut tx.input[0].witness;
+		witness.push(Vec::new());
+		witness.push([0; MAX_SIGNATURE_LEN]);
+		witness
+			.push_ecdsa_signature(&BitcoinSignature::sighash_all(commitment_tx.counterparty_sig));
+		witness.push(self.funding_redeemscript.as_bytes());
+		tx.weight().to_wu()
 	}
 
 	#[rustfmt::skip]

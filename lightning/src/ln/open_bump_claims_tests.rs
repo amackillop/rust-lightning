@@ -8,23 +8,25 @@
 // licenses.
 
 //! Tests for [`ChannelMonitor::open_bump_claims`], [`ChannelMonitor::has_payment_preimage`] and
-//! [`ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat`].
+//! [`ChannelMonitor::unconfirmed_holder_commitment`].
 //!
 //! [`ChannelMonitor::open_bump_claims`]: crate::chain::channelmonitor::ChannelMonitor::open_bump_claims
 //! [`ChannelMonitor::has_payment_preimage`]: crate::chain::channelmonitor::ChannelMonitor::has_payment_preimage
-//! [`ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat`]: crate::chain::channelmonitor::ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat
+//! [`ChannelMonitor::unconfirmed_holder_commitment`]: crate::chain::channelmonitor::ChannelMonitor::unconfirmed_holder_commitment
 
 use crate::chain::channelmonitor::{
-	ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY,
+	ChannelMonitor, ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY,
 };
+use crate::chain::BlockLocator;
 use crate::events::bump_transaction::BumpTransactionEvent;
 use crate::events::Event;
 use crate::ln::functional_test_utils::*;
-use crate::ln::msgs::BaseMessageHandler;
+use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
 use crate::ln::types::ChannelId;
 use crate::types::payment::{PaymentHash, PaymentPreimage};
 use crate::util::config::UserConfig;
-use crate::util::ser::Writeable;
+use crate::util::ser::{ReadableArgs, Writeable};
+use crate::util::test_channel_signer::TestChannelSigner;
 
 use bitcoin::{OutPoint, Transaction};
 
@@ -318,7 +320,8 @@ fn channel_without_anchors_has_no_open_bump_claims() {
 }
 
 fn claimed_amounts(node: &Node, channel_id: ChannelId) -> Vec<u64> {
-	let mut amounts = get_monitor!(node, channel_id).unconfirmed_holder_claimed_htlc_amounts_sat();
+	let commitment = get_monitor!(node, channel_id).unconfirmed_holder_commitment();
+	let mut amounts = commitment.map_or_else(Vec::new, |c| c.claimed_htlc_amounts_sat);
 	amounts.sort_unstable();
 	amounts
 }
@@ -374,5 +377,116 @@ fn unconfirmed_holder_commitment_lists_claimed_inbound_htlcs() {
 	for p2a_anchor in [false, true] {
 		do_test_unconfirmed_holder_claimed_htlcs(p2a_anchor, false);
 		do_test_unconfirmed_holder_claimed_htlcs(p2a_anchor, true);
+	}
+}
+
+/// The commitment transaction of the `ChannelClose` event pending on `node`.
+fn closing_commitment(node: &Node) -> Transaction {
+	let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+	events
+		.into_iter()
+		.find_map(|event| match event {
+			Event::BumpTransaction(BumpTransactionEvent::ChannelClose {
+				commitment_tx, ..
+			}) => Some(commitment_tx),
+			_ => None,
+		})
+		.unwrap()
+}
+
+#[test]
+fn unconfirmed_holder_commitment_weighs_the_signed_transaction() {
+	for p2a_anchor in [false, true] {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let config = anchor_config(p2a_anchor);
+		let node_chanmgrs =
+			create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let (_, _, chan_id, _) =
+			create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+		let preimages: Vec<_> =
+			(0..6).map(|_| route_payment(&nodes[0], &[&nodes[1]], 10_000_000).0).collect();
+		// The fulfills are never delivered, so every HTLC stays on the commitment.
+		for preimage in preimages {
+			nodes[1].node.claim_funds(preimage);
+		}
+		assert_eq!(get_monitor!(nodes[1], chan_id).unconfirmed_holder_commitment(), None);
+
+		let node_a_id = nodes[0].node.get_our_node_id();
+		let message = "test".to_string();
+		nodes[1].node.force_close_broadcasting_latest_txn(&chan_id, &node_a_id, message).unwrap();
+		let commitment_tx = closing_commitment(&nodes[1]);
+		// The funding witness is the CHECKMULTISIG dummy, both signatures and the script.
+		let shortest_sig_len =
+			commitment_tx.input[0].witness.iter().skip(1).take(2).map(<[u8]>::len).min().unwrap();
+
+		let commitment = get_monitor!(nodes[1], chan_id).unconfirmed_holder_commitment().unwrap();
+		assert_eq!(commitment.nondust_htlc_count, 6);
+		assert_eq!(commitment.claimed_htlc_amounts_sat, vec![10_000; 6]);
+		let signed_wu = commitment_tx.weight().to_wu();
+		assert!(commitment.weight_wu >= signed_wu);
+		assert!(commitment.weight_wu - signed_wu <= 72 - shortest_sig_len as u64);
+		drain(&nodes);
+	}
+}
+
+#[test]
+fn late_holder_update_does_not_change_the_unconfirmed_holder_commitment() {
+	for p2a_anchor in [false, true] {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let config = anchor_config(p2a_anchor);
+		let node_chanmgrs =
+			create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let (_, _, chan_id, _) =
+			create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+		let (preimage, payment_hash, ..) = route_payment(&nodes[0], &[&nodes[1]], 10_000_000);
+		let node_a_id = nodes[0].node.get_our_node_id();
+		let node_b_id = nodes[1].node.get_our_node_id();
+
+		// Run the fulfill up to the commitment_signed which removes the HTLC from B's commitment.
+		nodes[1].node.claim_funds(preimage);
+		check_added_monitors(&nodes[1], 1);
+		expect_payment_claimed!(nodes[1], payment_hash, 10_000_000);
+		let mut updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
+		let fulfill = updates.update_fulfill_htlcs.remove(0);
+		nodes[0].node.handle_update_fulfill_htlc(node_b_id, fulfill);
+		nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &updates.commitment_signed);
+		check_added_monitors(&nodes[0], 1);
+		let (raa, commitment_signed) = get_revoke_commit_msgs(&nodes[0], &node_b_id);
+		nodes[1].node.handle_revoke_and_ack(node_a_id, &raa);
+		check_added_monitors(&nodes[1], 1);
+
+		get_monitor!(nodes[1], chan_id).broadcast_latest_holder_commitment_txn(
+			&nodes[1].tx_broadcaster,
+			&nodes[1].fee_estimator,
+			&nodes[1].logger,
+		);
+		let before = get_monitor!(nodes[1], chan_id).unconfirmed_holder_commitment().unwrap();
+		assert_eq!(before.claimed_htlc_amounts_sat, vec![10_000]);
+
+		nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &commitment_signed);
+		let after = get_monitor!(nodes[1], chan_id).unconfirmed_holder_commitment();
+		assert_eq!(after.as_ref(), Some(&before));
+
+		let encoded = get_monitor!(nodes[1], chan_id).encode();
+		let keys = nodes[1].keys_manager;
+		let (_, reloaded) = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
+			&mut &encoded[..],
+			(keys, keys),
+		)
+		.unwrap();
+		assert_eq!(reloaded.unconfirmed_holder_commitment(), Some(before));
+
+		// The late update did replace the monitor's latest holder commitment.
+		let latest = get_monitor!(nodes[1], chan_id)
+			.unsafe_get_latest_holder_commitment_txn(&nodes[1].logger);
+		assert!(latest[0].output.iter().all(|output| output.value.to_sat() != 10_000));
+		nodes[1].chain_monitor.added_monitors.lock().unwrap().clear();
+		nodes[1].node.get_and_clear_pending_msg_events();
+		nodes[1].node.get_and_clear_pending_events();
+		drain(&nodes);
 	}
 }
