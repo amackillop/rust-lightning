@@ -171,15 +171,18 @@ impl OutputSpendStatus {
 		}
 	}
 
-	fn confirmed(
+	fn confirmed<L: Logger>(
 		&mut self, confirmation_hash: BlockHash, confirmation_height: u32,
-		latest_spending_tx: Transaction,
+		latest_spending_tx: Transaction, logger: &L,
 	) {
 		match self {
 			Self::PendingInitialBroadcast { .. } => {
-				// Generally we can't see any of our transactions confirmed if they haven't been
-				// broadcasted yet, so this should never be reachable via `transactions_confirmed`.
-				debug_assert!(false, "We should never confirm when we haven't broadcasted. This a bug and should never happen, please report.");
+				log_debug!(
+					logger,
+					"Tracked spendable output confirmed externally in {} at height {} before initial broadcast",
+					latest_spending_tx.compute_txid(),
+					confirmation_height,
+				);
 				*self = Self::PendingThresholdConfirmations {
 					first_broadcast_hash: confirmation_hash,
 					latest_broadcast_height: confirmation_height,
@@ -456,6 +459,12 @@ where
 					continue;
 				}
 
+				if let Some(filter) = self.chain_data_source.as_ref() {
+					let watched_output =
+						output_info.to_watched_output(state_lock.best_block.block_hash);
+					filter.register_output(watched_output);
+				}
+
 				state_lock.outputs.push(output_info);
 				state_lock.dirty = true;
 			}
@@ -729,7 +738,12 @@ where
 		for (_, tx) in txdata {
 			for output_info in sweeper_state.outputs.iter_mut() {
 				if output_info.is_spent_in(*tx) {
-					output_info.status.confirmed(confirmation_hash, height, (*tx).clone())
+					output_info.status.confirmed(
+						confirmation_hash,
+						height,
+						(*tx).clone(),
+						&self.logger,
+					)
 				}
 			}
 		}
@@ -1195,14 +1209,16 @@ mod tests {
 	use super::*;
 	use crate::chain::transaction::OutPoint;
 	use crate::sign::{ChangeDestinationSource, OutputSpender};
+	use crate::sync::Arc;
 	use crate::util::async_poll::dummy_waker;
 	use crate::util::logger::Record;
 	use crate::util::native_async::MaybeSend;
+	use crate::util::test_utils::{TestChainSource, TestStore};
 
 	use bitcoin::hashes::Hash as _;
 	use bitcoin::secp256k1::All;
 	use bitcoin::transaction::Version;
-	use bitcoin::{Amount, BlockHash, ScriptBuf, Transaction, TxOut, Txid};
+	use bitcoin::{Amount, BlockHash, Network, ScriptBuf, Transaction, TxOut, Txid};
 
 	use core::future as core_future;
 	use core::pin::pin;
@@ -1253,6 +1269,13 @@ mod tests {
 			&'a self,
 		) -> impl Future<Output = Result<ScriptBuf, ()>> + MaybeSend + 'a {
 			core_future::ready(Ok(ScriptBuf::new()))
+		}
+	}
+
+	struct DummyChangeDestSourceSync;
+	impl ChangeDestinationSourceSync for DummyChangeDestSourceSync {
+		fn get_change_destination_script(&self) -> Result<ScriptBuf, ()> {
+			Ok(ScriptBuf::new())
 		}
 	}
 
@@ -1406,5 +1429,119 @@ mod tests {
 				..
 			} if confirmation_hash == header.block_hash()
 		));
+	}
+
+	type TestSweeper = OutputSweeperSync<
+		DummyBroadcaster,
+		Box<DummyChangeDestSourceSync>,
+		DummyFeeEstimator,
+		Arc<TestChainSource>,
+		Arc<TestStore>,
+		DummyLogger,
+		DummyOutputSpender,
+	>;
+
+	fn test_header(prev_blockhash: BlockHash) -> Header {
+		Header {
+			version: bitcoin::block::Version::NO_SOFT_FORK_SIGNALLING,
+			prev_blockhash,
+			merkle_root: bitcoin::hash_types::TxMerkleNode::all_zeros(),
+			time: 1,
+			bits: bitcoin::pow::CompactTarget::from_consensus(42),
+			nonce: 42,
+		}
+	}
+
+	#[test]
+	fn external_spend_before_initial_broadcast_confirms_and_prunes() {
+		for across_restart in [false, true] {
+			let best_block = BlockLocator::new(BlockHash::all_zeros(), 1_000);
+			let chain_source = Arc::new(TestChainSource::new(Network::Testnet));
+			let store = Arc::new(TestStore::new(false));
+			let sweeper: TestSweeper = OutputSweeperSync::new(
+				best_block,
+				DummyBroadcaster,
+				DummyFeeEstimator,
+				Some(Arc::clone(&chain_source)),
+				DummyOutputSpender,
+				Box::new(DummyChangeDestSourceSync),
+				Arc::clone(&store),
+				DummyLogger,
+			);
+
+			let outpoint = OutPoint { txid: Txid::all_zeros(), index: 0 };
+			let script_pubkey = ScriptBuf::new_op_return([]);
+			let descriptor = SpendableOutputDescriptor::StaticOutput {
+				outpoint,
+				output: TxOut {
+					value: Amount::from_sat(100_000),
+					script_pubkey: script_pubkey.clone(),
+				},
+				channel_keys_id: None,
+			};
+			sweeper.track_spendable_outputs(vec![descriptor], None, None, false, None).unwrap();
+			assert!(chain_source
+				.watched_outputs
+				.lock()
+				.unwrap()
+				.contains(&(outpoint, script_pubkey.clone())));
+
+			let (sweeper, chain_source) = if across_restart {
+				let bytes = KVStoreSync::read(
+					&*store,
+					OUTPUT_SWEEPER_PERSISTENCE_PRIMARY_NAMESPACE,
+					OUTPUT_SWEEPER_PERSISTENCE_SECONDARY_NAMESPACE,
+					OUTPUT_SWEEPER_PERSISTENCE_KEY,
+				)
+				.unwrap();
+				let chain_source = Arc::new(TestChainSource::new(Network::Testnet));
+				let (_, sweeper) = <(BlockLocator, TestSweeper)>::read(
+					&mut &bytes[..],
+					(
+						DummyBroadcaster,
+						DummyFeeEstimator,
+						Some(Arc::clone(&chain_source)),
+						DummyOutputSpender,
+						Box::new(DummyChangeDestSourceSync),
+						Arc::clone(&store),
+						DummyLogger,
+					),
+				)
+				.unwrap();
+				(sweeper, chain_source)
+			} else {
+				(sweeper, chain_source)
+			};
+			assert!(chain_source
+				.watched_outputs
+				.lock()
+				.unwrap()
+				.contains(&(outpoint, script_pubkey)));
+
+			let external_spend = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![bitcoin::TxIn {
+					previous_output: outpoint.into_bitcoin_outpoint(),
+					..Default::default()
+				}],
+				output: Vec::new(),
+			};
+			let conf_header = test_header(best_block.block_hash);
+			sweeper.best_block_updated(&conf_header, 1_001);
+			sweeper.transactions_confirmed(&conf_header, &[(0, &external_spend)], 1_001);
+			assert!(matches!(
+				sweeper.tracked_spendable_outputs()[0].status,
+				OutputSpendStatus::PendingThresholdConfirmations {
+					confirmation_height: 1_001,
+					confirmation_hash,
+					..
+				} if confirmation_hash == conf_header.block_hash()
+			));
+
+			let prune_height = 1_001 + PRUNE_DELAY_BLOCKS - 1;
+			sweeper.best_block_updated(&test_header(conf_header.block_hash()), prune_height);
+			assert!(sweeper.tracked_spendable_outputs().is_empty());
+		}
 	}
 }
