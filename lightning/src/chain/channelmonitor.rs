@@ -3426,6 +3426,29 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		self.inner.lock().unwrap().onchain_tx_handler.open_bump_claims()
 	}
 
+	/// Returns the amount in satoshis of each non-dust inbound HTLC whose preimage we hold on the
+	/// latest holder commitment transaction, in no particular order.
+	///
+	/// This is empty unless we have signed that transaction to force-close the channel and no
+	/// spend of the funding output is in the chain. [`Self::get_claimable_balances`] does not list
+	/// these HTLCs individually until then.
+	pub fn unconfirmed_holder_claimed_htlc_amounts_sat(&self) -> Vec<u64> {
+		let us = self.inner.lock().unwrap();
+		let funding_spend_confirmed = us.funding_spend_confirmed.is_some()
+			|| us
+				.onchain_events_awaiting_threshold_conf
+				.iter()
+				.any(|event| matches!(event.event, OnchainEvent::FundingSpendConfirmation { .. }));
+		if !us.holder_tx_signed || funding_spend_confirmed {
+			return Vec::new();
+		}
+		holder_commitment_htlcs!(us, CURRENT)
+			.filter(|htlc| !htlc.offered && htlc.transaction_output_index.is_some())
+			.filter(|htlc| us.payment_preimages.contains_key(&htlc.payment_hash))
+			.map(|htlc| htlc.amount_msat / 1000)
+			.collect()
+	}
+
 	pub(crate) fn get_stored_preimages(
 		&self,
 	) -> HashMap<PaymentHash, (PaymentPreimage, Vec<PaymentClaimDetails>)> {

@@ -7,10 +7,12 @@
 // You may not use this file except in accordance with one or both of these
 // licenses.
 
-//! Tests for [`ChannelMonitor::open_bump_claims`] and [`ChannelMonitor::has_payment_preimage`].
+//! Tests for [`ChannelMonitor::open_bump_claims`], [`ChannelMonitor::has_payment_preimage`] and
+//! [`ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat`].
 //!
 //! [`ChannelMonitor::open_bump_claims`]: crate::chain::channelmonitor::ChannelMonitor::open_bump_claims
 //! [`ChannelMonitor::has_payment_preimage`]: crate::chain::channelmonitor::ChannelMonitor::has_payment_preimage
+//! [`ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat`]: crate::chain::channelmonitor::ChannelMonitor::unconfirmed_holder_claimed_htlc_amounts_sat
 
 use crate::chain::channelmonitor::{
 	ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY,
@@ -22,6 +24,7 @@ use crate::ln::msgs::BaseMessageHandler;
 use crate::ln::types::ChannelId;
 use crate::types::payment::{PaymentHash, PaymentPreimage};
 use crate::util::config::UserConfig;
+use crate::util::ser::Writeable;
 
 use bitcoin::{OutPoint, Transaction};
 
@@ -312,4 +315,64 @@ fn channel_without_anchors_has_no_open_bump_claims() {
 	assert!(spends_commitment(nodes[0].tx_broadcaster.txn_broadcast()));
 	assert_eq!(open_claims(&nodes[0], chan_id), Vec::new());
 	drain(&nodes);
+}
+
+fn claimed_amounts(node: &Node, channel_id: ChannelId) -> Vec<u64> {
+	let mut amounts = get_monitor!(node, channel_id).unconfirmed_holder_claimed_htlc_amounts_sat();
+	amounts.sort_unstable();
+	amounts
+}
+
+fn do_test_unconfirmed_holder_claimed_htlcs(p2a_anchor: bool, counterparty_commitment: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let config = anchor_config(p2a_anchor);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
+	let node_b_reload;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, chan_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+	let (first_preimage, ..) = route_payment(&nodes[0], &[&nodes[1]], 10_000_900);
+	let (second_preimage, ..) = route_payment(&nodes[0], &[&nodes[1]], 20_000_000);
+	let (dust_preimage, ..) = route_payment(&nodes[0], &[&nodes[1]], 3_000);
+	route_payment(&nodes[0], &[&nodes[1]], 30_000_000);
+	let counterparty_tx = get_local_commitment_txn!(nodes[0], chan_id).pop().unwrap();
+	let holder_tx = get_local_commitment_txn!(nodes[1], chan_id).pop().unwrap();
+
+	nodes[1].node.claim_funds(first_preimage);
+	nodes[1].node.claim_funds(dust_preimage);
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), Vec::<u64>::new());
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let message = "test".to_string();
+	nodes[1].node.force_close_broadcasting_latest_txn(&chan_id, &node_a_id, message).unwrap();
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), vec![10_000]);
+	drain(&nodes);
+
+	nodes[1].node.claim_funds(second_preimage);
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), vec![10_000, 20_000]);
+	drain(&nodes);
+
+	let monitor = get_monitor!(nodes[1], chan_id).encode();
+	let manager = nodes[1].node.encode();
+	reload_node!(nodes[1], config, &manager, &[&monitor], persister, chain_monitor, node_b_reload);
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), vec![10_000, 20_000]);
+
+	let confirmed_tx = if counterparty_commitment { &counterparty_tx } else { &holder_tx };
+	mine_transaction(&nodes[1], confirmed_tx);
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), Vec::<u64>::new());
+	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
+	assert_eq!(claimed_amounts(&nodes[1], chan_id), Vec::<u64>::new());
+	drain(&nodes);
+}
+
+#[test]
+fn unconfirmed_holder_commitment_lists_claimed_inbound_htlcs() {
+	for p2a_anchor in [false, true] {
+		do_test_unconfirmed_holder_claimed_htlcs(p2a_anchor, false);
+		do_test_unconfirmed_holder_claimed_htlcs(p2a_anchor, true);
+	}
 }
